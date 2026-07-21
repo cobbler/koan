@@ -1,9 +1,53 @@
+# This file unit-tests koan.app's private (`_`-prefixed) helpers directly, by design.
+# pyright: reportPrivateUsage=false
+
+from typing import Any, Dict, List
 from unittest.mock import MagicMock, call
 
 import pytest
+from pytest_mock import MockerFixture
 
-from koan.app import Koan
+from koan.app import (
+    DISPLAY_PARAMS,
+    Koan,
+    _validate_dns_options,
+    _validate_virt_options,
+)
 from koan.cexceptions import InfoException
+
+
+def test_net_install_handles_template_object_autoinst(mocker):
+    # Arrange
+    # Cobbler >= 4.0 renders "autoinst"/"kickstart" as a Template item dict, not a
+    # path/URL string, so net_install() must not string-index it.
+    k = Koan()
+    k.profile = "myprofile"
+    k.system = None
+    k.is_virt = False
+    k.is_display = True
+    profile_data = {
+        "name": "myprofile",
+        "http_server": "cobbler.example.com",
+        "breed": "generic",
+        "kickstart": {
+            "uid": "template-uid",
+            "template_type": "cheetah",
+            "uri": {"schema": "importlib", "path": "/some/template"},
+        },
+    }
+    mocker.patch.object(k, "get_data", return_value=profile_data)
+    mocker.patch.object(k, "get_install_tree_from_autoinst")
+    after_download = MagicMock()
+
+    # Act
+    k.net_install(after_download)
+
+    # Assert
+    assert (
+        profile_data["autoinst"]
+        == "http://cobbler.example.com/cblr/svc/op/autoinstall/profile/myprofile"
+    )
+    after_download.assert_called_once_with(k, profile_data)
 
 
 def test_get_install_tree_from_autoinst_uses_http_server_port(mocker):
@@ -15,7 +59,7 @@ def test_get_install_tree_from_autoinst_uses_http_server_port(mocker):
     k.system = None
     profile_data = {
         "name": "centos7.4-x86_64",
-        "autoinst": "http://192.168.10.112:10080/cblr/svc/op/ks/profile/centos7.4-x86_64",
+        "autoinst": "http://192.168.10.112:10080/cblr/svc/op/autoinstall/profile/centos7.4-x86_64",
         "http_server": "192.168.10.112:10080",
     }
     mock_urlread = mocker.patch("koan.utils.urlread", return_value=b"")
@@ -27,8 +71,97 @@ def test_get_install_tree_from_autoinst_uses_http_server_port(mocker):
     requested_url = mock_urlread.call_args[0][0]
     assert (
         requested_url
-        == "http://192.168.10.112:10080/cblr/svc/op/ks/profile/centos7.4-x86_64"
+        == "http://192.168.10.112:10080/cblr/svc/op/autoinstall/profile/centos7.4-x86_64"
     )
+
+
+def test_net_install_takes_virt_type_from_nested_virt(mocker: MockerFixture) -> None:
+    # Arrange
+    k = Koan()
+    k.profile = "p1"
+    k.is_virt = True
+    k.is_display = True
+    k.virt_type = None
+    mocker.patch.object(
+        k,
+        "get_data",
+        return_value={"name": "p1", "virt": _nested_virt_options(type="openvz")},
+    )
+    mocker.patch("koan.app.os.path.exists", return_value=False)
+
+    # Act
+    k.net_install(MagicMock())
+
+    # Assert
+    assert k.virt_type == "openvz"
+
+
+def test_get_install_tree_prefers_merged_tree_from_flattened_meta() -> None:
+    # Arrange
+    # The rendered autoinstall_meta string already holds the tree merged over
+    # distro -> profile -> system, so a profile/system override wins without an RPC.
+    k = Koan()
+    k.xmlrpc_server = MagicMock()
+    profile_data: Dict[str, Any] = {
+        "breed": "suse",
+        "distro": "distro-uid-123",
+        "http_server": "srv",
+        "autoinstall_meta": "tree=http://@@http_server@@/cblr/links/override foo=bar ",
+    }
+
+    # Act
+    k.get_install_tree_from_profile_data(profile_data)
+
+    # Assert
+    assert profile_data["install_tree"] == "http://srv/cblr/links/override"
+    k.xmlrpc_server.get_distro.assert_not_called()
+
+
+def test_get_install_tree_falls_back_to_distro_when_tree_missing_from_string() -> None:
+    # Arrange
+    k = Koan()
+    k.xmlrpc_server = MagicMock()
+    k.xmlrpc_server.get_distro.return_value = {
+        "name": "leap161",
+        "autoinstall_meta": {"tree": "http://@@http_server@@/cblr/links/leap161"},
+    }
+    profile_data: Dict[str, Any] = {
+        "breed": "suse",
+        "distro": "distro-uid-123",
+        "http_server": "srv",
+        "autoinstall_meta": "foo=bar ",
+    }
+
+    # Act
+    k.get_install_tree_from_profile_data(profile_data)
+
+    # Assert
+    k.xmlrpc_server.get_distro.assert_called_once_with("distro-uid-123", False, True)
+    assert profile_data["install_tree"] == "http://srv/cblr/links/leap161"
+
+
+def test_get_install_tree_subprofile_walks_parent_for_tree() -> None:
+    # Arrange
+    # Subprofiles render distro == "" - the tree must come from the parent's distro.
+    k = Koan()
+    k.xmlrpc_server = _parent_chain_server(
+        {"sub": {"distro": "", "parent": "par"}, "par": {"distro": "d1"}},
+        {"name": "leap161", "autoinstall_meta": {"tree": "/cblr/links/leap161"}},
+    )
+    profile_data: Dict[str, Any] = {
+        "obj_type": "profile",
+        "uid": "sub",
+        "breed": "suse",
+        "distro": "",
+        "http_server": "srv",
+        "autoinstall_meta": "",
+    }
+
+    # Act
+    k.get_install_tree_from_profile_data(profile_data)
+
+    # Assert
+    assert profile_data["install_tree"] == "http://srv/cblr/links/leap161"
 
 
 # ---------------------------------------------------------------------------
@@ -230,15 +363,212 @@ def test_calc_virt_name_falls_back_to_time(mocker):
     assert result == "aa_bb_cc"
 
 
+def _nested_virt_options(**overrides: Any) -> Dict[str, Any]:
+    """Build a Cobbler >= 4.0-shaped rendered "virt" Options dict with all fields
+    present, overriding specific fields for the test at hand."""
+    virt = {
+        "auto_boot": False,
+        "cpus": 1,
+        "disk_driver": "raw",
+        "file_size": 0,
+        "path": "",
+        "pxe_boot": False,
+        "ram": 64,
+        "type": "auto",
+    }
+    virt.update(overrides)
+    return virt
+
+
+def test_validate_virt_options_accepts_complete_options_without_flattening() -> None:
+    # Arrange
+    data: Dict[str, Any] = {
+        "virt": _nested_virt_options(
+            ram=2048,
+            cpus=4,
+            disk_driver="qcow2",
+            file_size=10,
+            path="/var/lib/libvirt/images",
+            pxe_boot=True,
+            auto_boot=True,
+            type="qemu",
+        )
+    }
+
+    expected = {"virt": dict(data["virt"])}
+
+    # Act
+    _validate_virt_options(data)
+
+    # Assert
+    assert data == expected
+
+
+def test_validate_virt_options_missing_field_raises() -> None:
+    # Arrange
+    data: Dict[str, Any] = {"virt": {"cpus": 4}}
+
+    # Act / Assert
+    with pytest.raises(InfoException, match="missing expected field.*auto_boot"):
+        _validate_virt_options(data)
+
+
+def test_validate_virt_options_wrong_type_raises() -> None:
+    # Arrange
+    data: Dict[str, Any] = {"virt": "not-a-dict"}
+
+    # Act / Assert
+    with pytest.raises(InfoException, match="Unexpected type"):
+        _validate_virt_options(data)
+
+
+def test_validate_virt_options_noop_when_virt_absent() -> None:
+    # Arrange
+    # Distro data has no "virt" key at all.
+    data: Dict[str, Any] = {"name": "d1"}
+
+    # Act
+    _validate_virt_options(data)
+
+    # Assert
+    assert data == {"name": "d1"}
+
+
+def test_validate_virt_options_wrong_value_type_raises() -> None:
+    # Arrange
+    data: Dict[str, Any] = {
+        "virt": _nested_virt_options(path=["/var/lib/libvirt/images"])
+    }
+
+    # Act / Assert
+    with pytest.raises(InfoException, match="unexpected value type.*path"):
+        _validate_virt_options(data)
+
+
+def test_validate_virt_options_bool_rejected_for_numeric_field() -> None:
+    # Arrange
+    # bool is a subclass of int, so a plain isinstance() check would accept ram=True.
+    data: Dict[str, Any] = {"virt": _nested_virt_options(ram=True)}
+
+    # Act / Assert
+    with pytest.raises(InfoException, match="unexpected value type.*ram"):
+        _validate_virt_options(data)
+
+
+def test_validate_virt_options_lenient_warns_on_missing_field(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # Arrange
+    virt = _nested_virt_options(ram=512)
+    del virt["pxe_boot"]
+    data: Dict[str, Any] = {"virt": virt}
+
+    # Act
+    _validate_virt_options(data, strict=False)
+
+    # Assert
+    assert data == {"virt": virt}
+    out = capsys.readouterr().out
+    assert "warning:" in out
+    assert "pxe_boot" in out
+
+
+def test_validate_virt_options_lenient_warns_on_wrong_type(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # Arrange
+    data: Dict[str, Any] = {"virt": _nested_virt_options(ram="lots", cpus=2)}
+
+    # Act
+    _validate_virt_options(data, strict=False)
+
+    # Assert
+    assert "ram (got str)" in capsys.readouterr().out
+
+
+def test_validate_virt_options_lenient_non_dict_warns(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # Arrange
+    data: Dict[str, Any] = {"virt": "ram=512"}
+
+    # Act
+    _validate_virt_options(data, strict=False)
+
+    # Assert
+    assert "warning:" in capsys.readouterr().out
+
+
+def test_validate_dns_options_lenient_warns_on_missing_field(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # Arrange
+    data: Dict[str, Any] = {"dns": {"name_servers_search": []}}
+
+    # Act
+    _validate_dns_options(data, strict=False)
+
+    # Assert
+    assert data == {"dns": {"name_servers_search": []}}
+    assert "warning:" in capsys.readouterr().out
+
+
+def test_validate_dns_options_accepts_complete_options_without_flattening() -> None:
+    # Arrange
+    data: Dict[str, Any] = {
+        "dns": {
+            "name_servers": ["8.8.8.8", "8.8.4.4"],
+            "name_servers_search": ["example.com"],
+        }
+    }
+    expected = {"dns": dict(data["dns"])}
+
+    # Act
+    _validate_dns_options(data)
+
+    # Assert
+    assert data == expected
+
+
+def test_validate_dns_options_missing_field_raises() -> None:
+    # Arrange
+    data: Dict[str, Any] = {"dns": {"name_servers_search": []}}
+
+    # Act / Assert
+    with pytest.raises(InfoException, match="missing expected field.*name_servers"):
+        _validate_dns_options(data)
+
+
+def test_validate_dns_options_wrong_type_raises() -> None:
+    # Arrange
+    data: Dict[str, Any] = {"dns": "not-a-dict"}
+
+    # Act / Assert
+    with pytest.raises(InfoException, match="Unexpected type"):
+        _validate_dns_options(data)
+
+
+def test_validate_dns_options_noop_when_dns_absent() -> None:
+    # Arrange
+    # Distro data has no "dns" key at all.
+    data: Dict[str, Any] = {"name": "d1"}
+
+    # Act
+    _validate_dns_options(data)
+
+    # Assert
+    assert data == {"name": "d1"}
+
+
 @pytest.mark.parametrize(
     "override,data,expected",
     [
         (True, {}, True),
-        (False, {"virt_auto_boot": "1"}, True),
-        (False, {"virt_auto_boot": "true"}, True),
-        (False, {"virt_auto_boot": "Y"}, True),
-        (False, {"virt_auto_boot": "yes"}, True),
-        (False, {"virt_auto_boot": "0"}, False),
+        (False, {"virt": {"auto_boot": "1"}}, True),
+        (False, {"virt": {"auto_boot": "true"}}, True),
+        (False, {"virt": {"auto_boot": "Y"}}, True),
+        (False, {"virt": {"auto_boot": "yes"}}, True),
+        (False, {"virt": {"auto_boot": "0"}}, False),
         (False, {}, False),
     ],
 )
@@ -257,10 +587,10 @@ def test_calc_virt_autoboot(override, data, expected):
     "override,data,expected",
     [
         (True, {}, True),
-        (False, {"virt_pxe_boot": "1"}, True),
-        (False, {"virt_pxe_boot": "yes"}, True),
+        (False, {"virt": {"pxe_boot": "1"}}, True),
+        (False, {"virt": {"pxe_boot": "yes"}}, True),
         (False, {}, False),
-        (False, {"virt_pxe_boot": "0"}, False),
+        (False, {"virt": {"pxe_boot": "0"}}, False),
     ],
 )
 def test_calc_virt_pxeboot(override, data, expected):
@@ -277,7 +607,7 @@ def test_calc_virt_pxeboot(override, data, expected):
 def test_calc_virt_filesize_multiple_values():
     # Arrange
     k = Koan()
-    data = {"virt_file_size": "5,10"}
+    data = {"virt": {"file_size": "5,10"}}
 
     # Act
     result = k.calc_virt_filesize(data)
@@ -304,6 +634,15 @@ def test_calc_virt_filesize_default_when_missing():
         ("bogus", 5, 5),
         (None, 5, 5),
         ("", 5, 5),
+        # Cobbler's VirtOption.file_size is a float, so whole numbers arrive as "12.0".
+        ("12.0", 1, 12),
+        (12.0, 1, 12),
+        # Fractional sizes are kept; truncating 0.5 to 0 would mean "no disk".
+        ("0.5", 1, 0.5),
+        (10.5, 1, 10.5),
+        # Non-finite values fall back to the default.
+        ("nan", 5, 5),
+        ("inf", 5, 5),
     ],
 )
 def test_calc_virt_filesize2(size, default_filesize, expected):
@@ -317,10 +656,35 @@ def test_calc_virt_filesize2(size, default_filesize, expected):
     assert result == expected
 
 
+def test_calc_virt_filesize2_whole_numbers_stay_int():
+    # Arrange
+    k = Koan()
+
+    # Act
+    result = k.calc_virt_filesize2({}, size="12.0")
+
+    # Assert
+    # Command lines must show "12", not "12.0".
+    assert result == 12
+    assert type(result) is int
+
+
+def test_calc_virt_filesize_uses_nested_float_value_not_default():
+    # Arrange
+    k = Koan()
+    data = {"virt": _nested_virt_options(file_size=12.0)}
+
+    # Act
+    result = k.calc_virt_filesize(data)
+
+    # Assert
+    assert result == [12]
+
+
 def test_calc_virt_drivers_valid_and_invalid_mixed():
     # Arrange
     k = Koan()
-    data = {"virt_disk_driver": "qcow2,bogus"}
+    data = {"virt": {"disk_driver": "qcow2,bogus"}}
 
     # Act
     result = k.calc_virt_drivers(data)
@@ -343,8 +707,8 @@ def test_calc_virt_drivers_default():
 @pytest.mark.parametrize(
     "data,expected",
     [
-        ({"virt_ram": "128"}, 128),
-        ({"virt_ram": "32"}, 64),
+        ({"virt": {"ram": "128"}}, 128),
+        ({"virt": {"ram": "32"}}, 64),
         ({}, 64),
     ],
 )
@@ -368,14 +732,14 @@ def test_calc_virt_ram_non_numeric_string_raises():
 
     # Act / Assert
     with pytest.raises(ValueError):
-        k.calc_virt_ram({"virt_ram": "bogus"})
+        k.calc_virt_ram({"virt": {"ram": "bogus"}})
 
 
 @pytest.mark.parametrize(
     "data,expected",
     [
-        ({"virt_cpus": "4"}, 4),
-        ({"virt_cpus": "bogus"}, 1),
+        ({"virt": {"cpus": "4"}}, 4),
+        ({"virt": {"cpus": "bogus"}}, 1),
         ({}, 1),
     ],
 )
@@ -388,6 +752,86 @@ def test_calc_virt_cpus(data, expected):
 
     # Assert
     assert result == expected
+
+
+def test_calc_virt_methods_use_nested_virt_data_not_defaults() -> None:
+    # Arrange
+    # Cobbler >= 4.0 sends only the nested "virt" dict, no flat virt_* keys.
+    k = Koan()
+    data: Dict[str, Any] = {
+        "virt": _nested_virt_options(
+            ram=2048,
+            cpus=4,
+            disk_driver="qcow2",
+            auto_boot=True,
+            pxe_boot=True,
+            type="qemu",
+        )
+    }
+
+    # Act / Assert
+    assert k.calc_virt_ram(data) == 2048
+    assert k.calc_virt_cpus(data) == 4
+    assert k.calc_virt_drivers(data) == ["qcow2"]
+    assert k.calc_virt_autoboot(data, False) is True
+    assert k.calc_virt_pxeboot(data, False) is True
+
+
+def test_calc_virt_path_uses_nested_virt_path_not_default() -> None:
+    # Arrange
+    k = Koan()
+    k.virt_path = None
+    k.virt_type = "qemu"
+    k.force_path = True
+    data: Dict[str, Any] = {"virt": _nested_virt_options(path="/custom/images")}
+
+    # Act
+    result = k.calc_virt_path(data, "myguest")
+
+    # Assert
+    # "/custom/images" doesn't exist, so force_path returns it verbatim; the hardcoded
+    # default would start with "/var/lib/libvirt/images/".
+    assert result == ["/custom/images"]
+
+
+def test_virt_net_install_passes_nested_virt_to_create_func(
+    mocker: MockerFixture,
+) -> None:
+    # Arrange
+    # koan/virt/openvz.py reads profile_data["virt"] directly.
+    k = Koan()
+    k.virt_type = "openvz"
+    k.virt_bridge = None
+    k.virt_auto_boot = False
+    k.virt_pxe_boot = False
+    k.qemu_disk_type = None
+    k.qemu_net_type = None
+    k.qemu_machine_type = None
+    k.virtinstall_wait = True
+    k.virtinstall_noreboot = False
+    k.virtinstall_osimport = False
+    k.gfx_type = None
+    k.should_poll = False
+
+    profile_data: Dict[str, Any] = {
+        "name": "myguest",
+        "virt": _nested_virt_options(ram=1024, cpus=2, auto_boot=True),
+    }
+
+    mocker.patch.object(k, "load_virt_modules")
+    create_func = MagicMock(return_value="ok")
+    mocker.patch.object(k, "virt_choose", return_value=(None, create_func, False, None))
+
+    # Act
+    k.virt_net_install(profile_data)
+
+    # Assert
+    kwargs = create_func.call_args.kwargs
+    passed_profile_data = kwargs["profile_data"]
+    assert passed_profile_data["virt"] == _nested_virt_options(
+        ram=1024, cpus=2, auto_boot=True
+    )
+    assert not any(key.startswith("virt_") for key in passed_profile_data)
 
 
 def test_calc_virt_mac_not_virt_returns_none():
@@ -466,10 +910,25 @@ def test_get_data_plural_calls_get_x():
     k.xmlrpc_server.get_systems.assert_called_once_with()
 
 
+def test_get_data_network_interfaces_calls_get_network_interfaces():
+    # Arrange
+    k = Koan()
+    k.xmlrpc_server = MagicMock()
+    k.xmlrpc_server.get_network_interfaces.return_value = [{"name": "eth0"}]
+
+    # Act
+    result = k.get_data("network_interfaces")
+
+    # Assert
+    assert result == [{"name": "eth0"}]
+    k.xmlrpc_server.get_network_interfaces.assert_called_once_with()
+
+
 def test_get_data_singular_calls_get_x_as_rendered():
     # Arrange
     k = Koan()
     k.xmlrpc_server = MagicMock()
+    k.xmlrpc_server.get_profiles.return_value = []
     k.xmlrpc_server.get_profile_as_rendered.return_value = {"name": "p1"}
 
     # Act
@@ -478,6 +937,141 @@ def test_get_data_singular_calls_get_x_as_rendered():
     # Assert
     assert result == {"name": "p1"}
     k.xmlrpc_server.get_profile_as_rendered.assert_called_once_with("p1")
+
+
+def test_get_data_singular_resolves_name_to_uid_before_as_rendered() -> None:
+    # Arrange
+    # Cobbler >= 4.0's get_*_as_rendered() look items up by uid and return {} for a name.
+    k = Koan()
+    k.xmlrpc_server = MagicMock()
+    k.xmlrpc_server.get_profiles.return_value = [
+        {"name": "other", "uid": "other-uid"},
+        {"name": "p1", "uid": "p1-uid"},
+    ]
+    k.xmlrpc_server.get_profile_as_rendered.return_value = {"name": "p1"}
+
+    # Act
+    result = k.get_data("profile", "p1")
+
+    # Assert
+    assert result == {"name": "p1"}
+    k.xmlrpc_server.get_profile_as_rendered.assert_called_once_with("p1-uid")
+
+
+@pytest.mark.parametrize(
+    "what,server_method",
+    [
+        ("profile", "get_profile_as_rendered"),
+        ("system", "get_system_as_rendered"),
+        ("image", "get_image_as_rendered"),
+    ],
+)
+def test_get_data_singular_keeps_virt_nested(what: str, server_method: str) -> None:
+    # Arrange
+    k = Koan()
+    k.xmlrpc_server = MagicMock()
+    getattr(k.xmlrpc_server, server_method).return_value = {
+        "name": "x1",
+        "virt": _nested_virt_options(ram=512),
+    }
+
+    # Act
+    result = k.get_data(what, "x1")
+
+    # Assert
+    assert result["virt"]["ram"] == 512
+    assert "virt_ram" not in result
+
+
+def _virt_without_pxe_boot() -> Dict[str, Any]:
+    virt = _nested_virt_options(ram=512)
+    del virt["pxe_boot"]
+    return virt
+
+
+def test_get_data_singular_lenient_virt_when_not_virt() -> None:
+    # Arrange
+    # --display/--replace-self/--kexec/--update-files never use virt settings, so a
+    # renamed or missing virt field on a newer Cobbler must not abort them.
+    k = Koan()
+    k.is_virt = False
+    k.xmlrpc_server = MagicMock()
+    k.xmlrpc_server.get_profile_as_rendered.return_value = {
+        "name": "p1",
+        "virt": _virt_without_pxe_boot(),
+    }
+
+    # Act
+    result = k.get_data("profile", "p1")
+
+    # Assert
+    assert result["virt"]["ram"] == 512
+
+
+def test_get_data_singular_strict_virt_when_virt() -> None:
+    # Arrange
+    k = Koan()
+    k.is_virt = True
+    k.xmlrpc_server = MagicMock()
+    k.xmlrpc_server.get_profile_as_rendered.return_value = {
+        "name": "p1",
+        "virt": _virt_without_pxe_boot(),
+    }
+
+    # Act / Assert
+    with pytest.raises(InfoException, match="missing expected field"):
+        k.get_data("profile", "p1")
+
+
+def test_get_data_singular_strict_dns_with_static_interface() -> None:
+    # Arrange
+    k = Koan()
+    k.static_interface = "eth0"
+    k.xmlrpc_server = MagicMock()
+    k.xmlrpc_server.get_system_as_rendered.return_value = {
+        "name": "s1",
+        "dns": {"name_servers_search": []},
+    }
+
+    # Act / Assert
+    with pytest.raises(InfoException, match="'dns' options are missing"):
+        k.get_data("system", "s1")
+
+
+def test_get_data_singular_lenient_dns_without_static_interface() -> None:
+    # Arrange
+    k = Koan()
+    k.xmlrpc_server = MagicMock()
+    k.xmlrpc_server.get_system_as_rendered.return_value = {
+        "name": "s1",
+        "dns": {"name_servers_search": []},
+    }
+
+    # Act
+    result = k.get_data("system", "s1")
+
+    # Assert
+    assert "name_servers" not in result
+
+
+def test_get_data_plural_untouched_by_virt_normalization() -> None:
+    # Arrange
+    k = Koan()
+    k.xmlrpc_server = MagicMock()
+    k.xmlrpc_server.get_systems.return_value = [
+        {"name": "s1"},
+        {"name": "s2", "virt": _nested_virt_options()},
+    ]
+
+    # Act
+    result = k.get_data("systems")
+
+    # Assert
+    # Plural results are a list and must skip the dict-only validation.
+    assert result == [
+        {"name": "s1"},
+        {"name": "s2", "virt": _nested_virt_options()},
+    ]
 
 
 def test_get_data_empty_result_raises():
@@ -556,7 +1150,8 @@ def test_get_distro_files_server_set_builds_http_urls(mocker):
     mocker.patch("koan.app.os.chdir")
     mock_urlgrab = mocker.patch("koan.app.utils.urlgrab")
     profile_data = {
-        "distro": "distro1",
+        "distro": "a1b2c3uid",
+        "distro_name": "distro1",
         "kernel": "/var/lib/tftpboot/vmlinuz",
         "initrd": "/var/lib/tftpboot/initrd.img",
         "http_server": "myhost",
@@ -613,6 +1208,168 @@ def test_get_distro_files_download_error_wrapped(mocker):
     # Act / Assert
     with pytest.raises(InfoException, match="error downloading files"):
         k.get_distro_files(profile_data, "/boot")
+
+
+def test_get_distro_files_uses_distro_name_not_uid(mocker: MockerFixture) -> None:
+    # Arrange
+    # Cobbler >= 4.0 renders "distro" as the distro's uid, but publishes kernel/initrd
+    # under images/<distro name>/ - the rendered "distro_name" key carries that name.
+    k = Koan()
+    k.server = "myhost"
+    mocker.patch("koan.app.os.chdir")
+    mock_urlgrab = mocker.patch("koan.app.utils.urlgrab")
+    profile_data = {
+        "distro": "0f3c9a1e2b4d4c6f8a0b1c2d3e4f5a6b",
+        "distro_name": "rhel9",
+        "kernel": "/var/lib/tftpboot/vmlinuz",
+        "initrd": "/var/lib/tftpboot/initrd.img",
+        "http_server": "myhost",
+    }
+
+    # Act
+    k.get_distro_files(profile_data, "/boot")
+
+    # Assert
+    assert mock_urlgrab.call_args_list == [
+        call("http://myhost/cobbler/images/rhel9/initrd.img", "/boot/initrd.img_koan"),
+        call("http://myhost/cobbler/images/rhel9/vmlinuz", "/boot/vmlinuz_koan"),
+    ]
+
+
+def _parent_chain_server(
+    profiles: Dict[str, Dict[str, Any]], distro: Dict[str, Any]
+) -> MagicMock:
+    def get_profile(uid: str, *_args: Any) -> Dict[str, Any]:
+        return profiles.get(uid, {})
+
+    server = MagicMock()
+    server.get_profile.side_effect = get_profile
+    server.get_distro.return_value = distro
+    return server
+
+
+def test_get_distro_files_subprofile_resolves_distro_name_via_parent(
+    mocker: MockerFixture,
+) -> None:
+    # Arrange
+    # A subprofile's empty "distro" overwrites its parent's uid while Cobbler renders
+    # it, so both "distro" and "distro_name" come back "" - walk up the parent chain.
+    k = Koan()
+    k.server = "myhost"
+    k.xmlrpc_server = _parent_chain_server(
+        {
+            "sub": {"distro": "", "parent": "par"},
+            "par": {"distro": "d1", "parent": ""},
+        },
+        {"name": "rhel9"},
+    )
+    mocker.patch("koan.app.os.chdir")
+    mock_urlgrab = mocker.patch("koan.app.utils.urlgrab")
+    profile_data = {
+        "obj_type": "profile",
+        "uid": "sub",
+        "distro": "",
+        "distro_name": "",
+        "kernel": "/var/lib/tftpboot/vmlinuz",
+        "initrd": "/var/lib/tftpboot/initrd.img",
+        "http_server": "myhost",
+    }
+
+    # Act
+    k.get_distro_files(profile_data, "/boot")
+
+    # Assert
+    assert mock_urlgrab.call_args_list == [
+        call("http://myhost/cobbler/images/rhel9/initrd.img", "/boot/initrd.img_koan"),
+        call("http://myhost/cobbler/images/rhel9/vmlinuz", "/boot/vmlinuz_koan"),
+    ]
+    k.xmlrpc_server.get_distro.assert_called_once_with("d1", False, True)
+
+
+def test_lookup_distro_system_starts_at_its_profile() -> None:
+    # Arrange
+    k = Koan()
+    k.xmlrpc_server = _parent_chain_server(
+        {"sub": {"distro": "", "parent": "par"}, "par": {"distro": "d1"}},
+        {"name": "rhel9"},
+    )
+
+    # Act
+    result = k._lookup_distro(
+        {"obj_type": "system", "uid": "sys-uid", "profile": "sub", "distro": ""}
+    )
+
+    # Assert
+    assert result == {"name": "rhel9"}
+
+
+def test_lookup_distro_stops_on_parent_loop() -> None:
+    # Arrange
+    k = Koan()
+    k.xmlrpc_server = _parent_chain_server(
+        {"sub": {"distro": "", "parent": "sub"}}, {"name": "never"}
+    )
+
+    # Act
+    result = k._lookup_distro({"obj_type": "profile", "uid": "sub", "distro": ""})
+
+    # Assert
+    assert result == {}
+    assert k.xmlrpc_server.get_profile.call_count <= 10
+    k.xmlrpc_server.get_distro.assert_not_called()
+
+
+def test_get_distro_files_unresolvable_distro_raises(mocker: MockerFixture) -> None:
+    # Arrange
+    k = Koan()
+    k.server = "myhost"
+    k.xmlrpc_server = _parent_chain_server({}, {})
+    mocker.patch("koan.app.os.chdir")
+    mocker.patch("koan.app.utils.urlgrab")
+    profile_data = {
+        "obj_type": "profile",
+        "uid": "orphan",
+        "distro": "",
+        "distro_name": "",
+        "kernel": "/var/lib/tftpboot/vmlinuz",
+        "initrd": "/var/lib/tftpboot/initrd.img",
+        "http_server": "myhost",
+    }
+
+    # Act / Assert
+    with pytest.raises(InfoException, match="Could not determine the distro"):
+        k.get_distro_files(profile_data, "/boot")
+
+
+def test_display_prints_nested_virt_fields_as_dotted_names(
+    mocker: MockerFixture, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # Arrange
+    k = Koan()
+    profile_data = {
+        "name": "p1",
+        "virt": _nested_virt_options(ram=2048, type="qemu", path=""),
+    }
+
+    def fake_net_install(after_download: Any) -> None:
+        after_download(k, profile_data)
+
+    mocker.patch.object(k, "net_install", side_effect=fake_net_install)
+
+    # Act
+    k.display()
+
+    # Assert
+    out = capsys.readouterr().out
+    assert "virt.ram  : 2048" in out
+    assert "virt.type  : qemu" in out
+    assert "virt.path  : \n" in out
+    assert "virt_ram" not in out
+
+
+def test_display_params_include_distro_and_profile_names() -> None:
+    assert "distro_name" in DISPLAY_PARAMS
+    assert "profile_name" in DISPLAY_PARAMS
 
 
 # ---------------------------------------------------------------------------
@@ -699,6 +1456,20 @@ def test_calc_kernel_args_appends_kernel_options():
     assert result == "foo=bar baz "
 
 
+def _iface(
+    address: str, netmask: str, dns_name: str, default_gateway: str = ""
+) -> Dict[str, Any]:
+    """A rendered Cobbler 4 interface: addresses nested under "ipv4"/"dns"."""
+    return {
+        "ipv4": {
+            "address": address,
+            "netmask": netmask,
+            "default_gateway": default_gateway,
+        },
+        "dns": {"name": dns_name},
+    }
+
+
 def test_calc_kernel_args_static_interface_redhat_non_newdracut():
     # Arrange
     k = Koan()
@@ -708,15 +1479,9 @@ def test_calc_kernel_args_static_interface_redhat_non_newdracut():
         "breed": "redhat",
         "kernel_options": "",
         "os_version": "rhel6",
-        "interfaces": {
-            "eth0": {
-                "ip_address": "1.2.3.4",
-                "netmask": "255.255.255.0",
-                "dns_name": "host1",
-            }
-        },
+        "interfaces": {"eth0": _iface("1.2.3.4", "255.255.255.0", "host1")},
         "gateway": "1.2.3.1",
-        "name_servers": ["8.8.8.8", "8.8.4.4"],
+        "dns": {"name_servers": ["8.8.8.8", "8.8.4.4"]},
     }
 
     # Act
@@ -738,15 +1503,9 @@ def test_calc_kernel_args_static_interface_redhat_newdracut_rhel7():
         "breed": "redhat",
         "kernel_options": "",
         "os_version": "rhel7",
-        "interfaces": {
-            "eth0": {
-                "ip_address": "1.2.3.4",
-                "netmask": "255.255.255.0",
-                "dns_name": "host1",
-            }
-        },
+        "interfaces": {"eth0": _iface("1.2.3.4", "255.255.255.0", "host1")},
         "gateway": "1.2.3.1",
-        "name_servers": ["8.8.8.8", "8.8.4.4"],
+        "dns": {"name_servers": ["8.8.8.8", "8.8.4.4"]},
     }
 
     # Act
@@ -768,15 +1527,9 @@ def test_calc_kernel_args_static_interface_redhat_newdracut_fedora():
         "breed": "redhat",
         "kernel_options": "",
         "os_version": "fedora18",
-        "interfaces": {
-            "eth0": {
-                "ip_address": "1.2.3.4",
-                "netmask": "255.255.255.0",
-                "dns_name": "host1",
-            }
-        },
+        "interfaces": {"eth0": _iface("1.2.3.4", "255.255.255.0", "host1")},
         "gateway": "1.2.3.1",
-        "name_servers": ["8.8.8.8", "8.8.4.4"],
+        "dns": {"name_servers": ["8.8.8.8", "8.8.4.4"]},
     }
 
     # Act
@@ -797,15 +1550,9 @@ def test_calc_kernel_args_static_interface_debian():
         "breed": "debian",
         "kernel_options": "",
         "os_version": "debian10",
-        "interfaces": {
-            "eth0": {
-                "ip_address": "1.2.3.4",
-                "netmask": "255.255.255.0",
-                "dns_name": "host1",
-            }
-        },
+        "interfaces": {"eth0": _iface("1.2.3.4", "255.255.255.0", "host1")},
         "gateway": "1.2.3.1",
-        "name_servers": ["8.8.8.8", "8.8.4.4"],
+        "dns": {"name_servers": ["8.8.8.8", "8.8.4.4"]},
         "hostname": "host1.example.com",
         "name": "somename",
     }
@@ -830,15 +1577,9 @@ def test_calc_kernel_args_static_interface_suse():
         "breed": "suse",
         "kernel_options": "",
         "os_version": "suse15",
-        "interfaces": {
-            "eth0": {
-                "ip_address": "1.2.3.4",
-                "netmask": "255.255.255.0",
-                "dns_name": "host1",
-            }
-        },
+        "interfaces": {"eth0": _iface("1.2.3.4", "255.255.255.0", "host1")},
         "gateway": "1.2.3.1",
-        "name_servers": ["8.8.8.8", "8.8.4.4"],
+        "dns": {"name_servers": ["8.8.8.8", "8.8.4.4"]},
     }
 
     # Act
@@ -861,15 +1602,9 @@ def test_calc_kernel_args_static_interface_eth_alternate_name_lookup():
         "breed": "redhat",
         "kernel_options": "",
         "os_version": "rhel6",
-        "interfaces": {
-            "intf0": {
-                "ip_address": "9.9.9.9",
-                "netmask": "255.255.255.0",
-                "dns_name": "h",
-            }
-        },
+        "interfaces": {"intf0": _iface("9.9.9.9", "255.255.255.0", "h")},
         "gateway": None,
-        "name_servers": None,
+        "dns": {"name_servers": None},
     }
 
     # Act
@@ -889,15 +1624,9 @@ def test_calc_kernel_args_static_interface_non_eth_direct_lookup():
         "breed": "redhat",
         "kernel_options": "",
         "os_version": "rhel6",
-        "interfaces": {
-            "bond0": {
-                "ip_address": "9.9.9.9",
-                "netmask": "255.255.255.0",
-                "dns_name": "h",
-            }
-        },
+        "interfaces": {"bond0": _iface("9.9.9.9", "255.255.255.0", "h")},
         "gateway": None,
-        "name_servers": None,
+        "dns": {"name_servers": None},
     }
 
     # Act
@@ -906,6 +1635,139 @@ def test_calc_kernel_args_static_interface_non_eth_direct_lookup():
     # Assert
     assert "ip=9.9.9.9" in result
     assert "ksdevice=bond0" in result
+
+
+def test_calc_kernel_args_static_interface_rhel9_without_ip_keeps_nameservers() -> None:
+    # Arrange
+    k = Koan()
+    k.static_interface = "eth0"
+    pd = {
+        "autoinst": None,
+        "breed": "redhat",
+        "kernel_options": "",
+        "os_version": "rhel9",
+        "interfaces": {"eth0": _iface("", "", "")},
+        "gateway": "",
+        "dns": {"name_servers": ["10.0.0.1"]},
+    }
+
+    # Act
+    result = k.calc_kernel_args(pd)
+
+    # Assert
+    assert "nameserver=10.0.0.1" in result
+    assert "ip=" not in result
+
+
+def test_calc_kernel_args_static_interface_newdracut_empty_hostname_and_gateway() -> (
+    None
+):
+    # Arrange
+    # An unset dns.name / gateway must leave the dracut ip= field empty, not "None".
+    k = Koan()
+    k.static_interface = "eth0"
+    pd = {
+        "autoinst": None,
+        "breed": "redhat",
+        "kernel_options": "",
+        "os_version": "rhel9",
+        "interfaces": {"eth0": _iface("10.0.0.5", "255.255.255.0", "")},
+        "gateway": "",
+        "dns": {"name_servers": ["10.0.0.1"]},
+    }
+
+    # Act
+    result = k.calc_kernel_args(pd)
+
+    # Assert
+    assert "ip=10.0.0.5:::24::eth0:none:10.0.0.1" in result
+    assert "None" not in result
+
+
+def test_calc_kernel_args_static_interface_newdracut_ip_without_netmask_raises() -> (
+    None
+):
+    # Arrange
+    k = Koan()
+    k.static_interface = "eth0"
+    pd: Dict[str, Any] = {
+        "autoinst": None,
+        "breed": "redhat",
+        "kernel_options": "",
+        "os_version": "rhel9",
+        "interfaces": {"eth0": _iface("10.0.0.5", "", "host1")},
+        "gateway": "10.0.0.1",
+        "dns": {"name_servers": []},
+    }
+
+    # Act / Assert
+    with pytest.raises(InfoException, match="netmask"):
+        k.calc_kernel_args(pd)
+
+
+def test_calc_kernel_args_static_interface_suse_empty_name_servers() -> None:
+    # Arrange
+    # Cobbler renders unset name servers as an empty list.
+    k = Koan()
+    k.static_interface = "eth0"
+    pd: Dict[str, Any] = {
+        "autoinst": None,
+        "breed": "suse",
+        "kernel_options": "",
+        "os_version": "sles15",
+        "interfaces": {"eth0": _iface("1.2.3.4", "255.255.255.0", "host1")},
+        "gateway": "",
+        "dns": {"name_servers": []},
+    }
+
+    # Act
+    result = k.calc_kernel_args(pd)
+
+    # Assert
+    assert "hostip=1.2.3.4" in result
+    assert "nameserver" not in result
+
+
+def test_calc_kernel_args_static_interface_prefers_interface_default_gateway() -> None:
+    # Arrange
+    k = Koan()
+    k.static_interface = "eth0"
+    pd: Dict[str, Any] = {
+        "autoinst": None,
+        "breed": "redhat",
+        "kernel_options": "",
+        "os_version": "rhel6",
+        "interfaces": {
+            "eth0": _iface("1.2.3.4", "255.255.255.0", "host1", "1.2.3.254")
+        },
+        "gateway": "1.2.3.1",
+        "dns": {"name_servers": []},
+    }
+
+    # Act
+    result = k.calc_kernel_args(pd)
+
+    # Assert
+    assert "gateway=1.2.3.254" in result
+
+
+def test_calc_kernel_args_static_interface_unknown_interface_raises() -> None:
+    # Arrange
+    k = Koan()
+    k.static_interface = "eth7"
+    pd: Dict[str, Any] = {
+        "autoinst": None,
+        "breed": "redhat",
+        "kernel_options": "",
+        "os_version": "rhel9",
+        "interfaces": {"eth0": _iface("1.2.3.4", "255.255.255.0", "host1")},
+        "gateway": "",
+        "dns": {"name_servers": []},
+    }
+
+    # Act / Assert
+    with pytest.raises(InfoException, match="eth7"):
+        k.calc_kernel_args(pd)
 
 
 def test_calc_kernel_args_kopts_override_adds_options():
@@ -1345,23 +2207,6 @@ def test_run_dispatches_to_update_files(mocker):
     k.update_files.assert_called_once()
 
 
-def test_run_dispatches_to_update_config(mocker):
-    # Arrange
-    k = Koan()
-    k.server = "host"
-    k.is_update_config = True
-    k.system = "sys1"
-    mocker.patch("koan.app.utils.connect_to_server", return_value=MagicMock())
-    mocker.patch("koan.app.os.getuid", return_value=0)
-    mocker.patch.object(k, "update_config")
-
-    # Act
-    k.run()
-
-    # Assert
-    k.update_config.assert_called_once()
-
-
 def test_run_dispatches_to_display_by_default(mocker):
     # Arrange
     k = Koan()
@@ -1423,139 +2268,6 @@ def test_ask_profile_connect_failure_raises(mocker):
     # Act / Assert
     with pytest.raises(InfoException):
         k.ask_profile()
-
-
-def test_autodetect_system_no_match_raises(mocker):
-    # Arrange
-    k = Koan()
-    mocker.patch.object(
-        k,
-        "get_data",
-        return_value=[
-            {
-                "name": "sysA",
-                "interfaces": {
-                    "eth0": {
-                        "mac_address": "00:00:00:00:00:00",
-                        "ip_address": "9.9.9.9",
-                    }
-                },
-            }
-        ],
-    )
-    mocker.patch(
-        "koan.app.utils.get_network_info",
-        return_value={
-            "eth0": {"mac_address": "aa:bb:cc:dd:ee:ff", "ip_address": "1.2.3.4"}
-        },
-    )
-
-    # Act / Assert
-    with pytest.raises(InfoException, match="Could not find a matching system"):
-        k.autodetect_system()
-
-
-def test_autodetect_system_no_match_interactive_returns_none(mocker):
-    # Arrange
-    k = Koan()
-    mocker.patch.object(
-        k,
-        "get_data",
-        return_value=[
-            {
-                "name": "sysA",
-                "interfaces": {
-                    "eth0": {
-                        "mac_address": "00:00:00:00:00:00",
-                        "ip_address": "9.9.9.9",
-                    }
-                },
-            }
-        ],
-    )
-    mocker.patch(
-        "koan.app.utils.get_network_info",
-        return_value={
-            "eth0": {"mac_address": "aa:bb:cc:dd:ee:ff", "ip_address": "1.2.3.4"}
-        },
-    )
-
-    # Act
-    result = k.autodetect_system(allow_interactive=True)
-
-    # Assert
-    assert result is None
-
-
-def test_autodetect_system_single_match_by_mac(mocker):
-    # Arrange
-    k = Koan()
-    mocker.patch.object(
-        k,
-        "get_data",
-        return_value=[
-            {
-                "name": "sysA",
-                "interfaces": {
-                    "eth0": {
-                        "mac_address": "AA:BB:CC:DD:EE:FF",
-                        "ip_address": "9.9.9.9",
-                    }
-                },
-            }
-        ],
-    )
-    mocker.patch(
-        "koan.app.utils.get_network_info",
-        return_value={
-            "eth0": {"mac_address": "aa:bb:cc:dd:ee:ff", "ip_address": "1.2.3.4"}
-        },
-    )
-
-    # Act
-    result = k.autodetect_system()
-
-    # Assert
-    assert result == "sysA"
-
-
-def test_autodetect_system_multiple_matches_raises(mocker):
-    # Arrange
-    k = Koan()
-    mocker.patch.object(
-        k,
-        "get_data",
-        return_value=[
-            {
-                "name": "sysA",
-                "interfaces": {
-                    "eth0": {
-                        "mac_address": "AA:BB:CC:DD:EE:FF",
-                        "ip_address": "9.9.9.9",
-                    }
-                },
-            },
-            {
-                "name": "sysB",
-                "interfaces": {
-                    "eth0": {
-                        "mac_address": "11:22:33:44:55:66",
-                        "ip_address": "1.2.3.4",
-                    }
-                },
-            },
-        ],
-    )
-    mocker.patch(
-        "koan.app.utils.get_network_info",
-        return_value={
-            "eth0": {"mac_address": "aa:bb:cc:dd:ee:ff", "ip_address": "1.2.3.4"}
-        },
-    )
-
-    # Act / Assert
-    with pytest.raises(InfoException, match="Error: Multiple systems matched"):
-        k.autodetect_system()
 
 
 def test_virt_choose_virt_clone_image():
@@ -1746,3 +2458,177 @@ def test_get_install_tree_from_profile_data_non_suse_exception_is_swallowed():
 
     # Assert
     assert "install_tree" not in profile_data
+
+
+def test_get_install_tree_from_profile_data_suse_rpc_failure_propagates_not_mislabeled():
+    # Arrange
+    # A failing get_distro() RPC is not a missing tree and must not become the suse
+    # "No install tree found" error.
+    k = Koan()
+    k.xmlrpc_server = MagicMock()
+    k.xmlrpc_server.get_distro.side_effect = ConnectionError("connection refused")
+    profile_data = {
+        "breed": "suse",
+        "distro": "distro-uid-123",
+        "http_server": "cobbler.example.com",
+        # No tree in the rendered string, so the distro must be fetched over RPC.
+        "autoinstall_meta": "foo=bar ",
+    }
+
+    # Act / Assert
+    with pytest.raises(ConnectionError, match="connection refused"):
+        k.get_install_tree_from_profile_data(profile_data)
+
+
+# ---------------------------------------------------------------------------
+# autodetect_system - Cobbler 4 keeps interfaces as separate network_interface items
+# ---------------------------------------------------------------------------
+
+
+def _autodetect_koan(
+    mocker: MockerFixture,
+    interfaces: List[Dict[str, Any]],
+    local_netinfo: Dict[str, Dict[str, str]],
+) -> Koan:
+    k = Koan()
+    # get_systems() items carry no "interfaces" key in Cobbler 4.
+    systems = [{"name": "web1", "uid": "s1"}, {"name": "db1", "uid": "s2"}]
+    data = {"systems": systems, "network_interfaces": interfaces}
+
+    def get_data(what: str) -> Any:
+        return data[what]
+
+    mocker.patch.object(k, "get_data", side_effect=get_data)
+    mocker.patch("koan.app.utils.get_network_info", return_value=local_netinfo)
+    return k
+
+
+def test_autodetect_system_matches_by_mac_via_network_interfaces(
+    mocker: MockerFixture,
+) -> None:
+    # Arrange
+    k = _autodetect_koan(
+        mocker,
+        [
+            {
+                "name": "eth0",
+                "system_uid": "s1",
+                "mac_address": "aa:bb:cc:dd:ee:ff",
+                "ipv4": {"address": ""},
+            }
+        ],
+        {"eth0": {"mac_address": "AA:BB:CC:DD:EE:FF", "ip_address": "?"}},
+    )
+
+    # Act / Assert
+    assert k.autodetect_system() == "web1"
+
+
+def test_autodetect_system_matches_by_ipv4_address(mocker: MockerFixture) -> None:
+    # Arrange
+    k = _autodetect_koan(
+        mocker,
+        [
+            {
+                "name": "eth0",
+                "system_uid": "s2",
+                "mac_address": "",
+                "ipv4": {"address": "10.0.0.7"},
+            }
+        ],
+        {"eth0": {"mac_address": "11:22:33:44:55:66", "ip_address": "10.0.0.7"}},
+    )
+
+    # Act / Assert
+    assert k.autodetect_system() == "db1"
+
+
+def test_autodetect_system_empty_values_never_match(mocker: MockerFixture) -> None:
+    # Arrange
+    # An interface with no MAC/IP must not match a local NIC that has none either.
+    k = _autodetect_koan(
+        mocker,
+        [
+            {
+                "name": "eth0",
+                "system_uid": "s1",
+                "mac_address": "",
+                "ipv4": {"address": ""},
+            }
+        ],
+        {
+            "lo": {"mac_address": "", "ip_address": ""},
+            "eth1": {"mac_address": "?", "ip_address": "?"},
+        },
+    )
+
+    # Act / Assert
+    with pytest.raises(InfoException, match="Could not find a matching system"):
+        k.autodetect_system()
+
+
+def test_autodetect_system_multiple_matches_raises(mocker: MockerFixture) -> None:
+    # Arrange
+    k = _autodetect_koan(
+        mocker,
+        [
+            {
+                "name": "eth0",
+                "system_uid": "s1",
+                "mac_address": "aa:bb:cc:dd:ee:ff",
+                "ipv4": {"address": ""},
+            },
+            {
+                "name": "eth0",
+                "system_uid": "s2",
+                "mac_address": "",
+                "ipv4": {"address": "10.0.0.7"},
+            },
+        ],
+        {"eth0": {"mac_address": "AA:BB:CC:DD:EE:FF", "ip_address": "10.0.0.7"}},
+    )
+
+    # Act / Assert
+    with pytest.raises(InfoException, match="Multiple systems matched"):
+        k.autodetect_system()
+
+
+def test_autodetect_system_no_match_raises(mocker: MockerFixture) -> None:
+    # Arrange
+    k = _autodetect_koan(
+        mocker,
+        [
+            {
+                "name": "eth0",
+                "system_uid": "s1",
+                "mac_address": "00:00:00:00:00:00",
+                "ipv4": {"address": "9.9.9.9"},
+            }
+        ],
+        {"eth0": {"mac_address": "aa:bb:cc:dd:ee:ff", "ip_address": "1.2.3.4"}},
+    )
+
+    # Act / Assert
+    with pytest.raises(InfoException, match="Could not find a matching system"):
+        k.autodetect_system()
+
+
+def test_autodetect_system_no_match_interactive_returns_none(
+    mocker: MockerFixture,
+) -> None:
+    # Arrange
+    k = _autodetect_koan(
+        mocker,
+        [
+            {
+                "name": "eth0",
+                "system_uid": "s1",
+                "mac_address": "00:00:00:00:00:00",
+                "ipv4": {"address": "9.9.9.9"},
+            }
+        ],
+        {"eth0": {"mac_address": "aa:bb:cc:dd:ee:ff", "ip_address": "1.2.3.4"}},
+    )
+
+    # Act / Assert
+    assert k.autodetect_system(allow_interactive=True) is None

@@ -313,3 +313,23 @@ def test_sanitize_nics_skips_bond_bridge_and_vlan_interfaces():
     result = _sanitize_nics(nics, "br1", "", None)
 
     assert result == [("br1", "dd:dd:dd:dd:dd:dd")]
+
+
+def test_build_commandline_fractional_disk_size():
+    cmd = build_commandline(
+        "xen:///",
+        name="foo",
+        ram=256,
+        uuid="ad6611b9-98e4-82c8-827f-051b6b6680d7",
+        vcpus=1,
+        bridge="br0",
+        disks=[("/tmp/foo1.img", 0.5)],
+        virt_type="xenpv",
+        profile_data={
+            "kernel_local": "kernel",
+            "initrd_local": "initrd",
+            "install_tree": "http://example.com/tree",
+        },
+    )
+
+    assert "--disk path=/tmp/foo1.img,size=0.5" in " ".join(cmd)

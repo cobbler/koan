@@ -519,12 +519,22 @@ def start_install(*args, **kwargs):
     # we use it for --ostemplate parameter
     template = kwargs["profile_data"]["breed"]
     hostname = kwargs["profile_data"]["hostname"]
-    ipadd = kwargs["profile_data"]["ip_address_eth0"]
-    nameserver = kwargs["profile_data"]["name_servers"][0]
-    diskspace = kwargs["profile_data"]["virt_file_size"]
-    physpages = kwargs["profile_data"]["virt_ram"]
-    cpus = kwargs["profile_data"]["virt_cpus"]
-    onboot = kwargs["profile_data"]["virt_auto_boot"]
+    # Cobbler >= 4.0 renders interface addresses nested under each interface's "ipv4".
+    ipadd = utils.nested_get(
+        kwargs["profile_data"], "interfaces", "eth0", "ipv4", "address"
+    )
+    if ipadd is None:
+        raise OVZCreateException(
+            "System has no IPv4 address on eth0, which the OpenVZ container needs"
+        )
+    nameserver = (
+        utils.nested_get(kwargs["profile_data"], "dns", "name_servers") or [""]
+    )[0]
+    virt = kwargs["profile_data"]["virt"]
+    diskspace = virt["file_size"]
+    physpages = virt["ram"]
+    cpus = virt["cpus"]
+    onboot = virt["auto_boot"]
 
     # we get [0,1] ot [False,True] and have to map it to [no,yes]
     onboot = "yes" if onboot == "1" or onboot else "no"
@@ -532,7 +542,11 @@ def start_install(*args, **kwargs):
     vz_meta = {}
 
     # get all vz_ parameters from autoinstall_meta
-    for key, value in kwargs["profile_data"]["autoinstall_meta"]:
+    # Rendered data flattens autoinstall_meta into a "key=value ..." string.
+    autoinstall_meta = utils.input_string_or_dict(
+        kwargs["profile_data"]["autoinstall_meta"]
+    )
+    for key, value in autoinstall_meta.items():
         if key.startswith("vz_"):
             vz_meta[key.replace("vz_", "").upper()] = value
 

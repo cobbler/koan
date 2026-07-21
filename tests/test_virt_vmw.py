@@ -28,6 +28,17 @@ def test_make_disk(rc, expected_exception, mocker):
     assert "/var/lib/vmware/images/foo" in cmd
 
 
+def test_make_disk_fractional_size_uses_whole_megabytes(mocker):
+    # Arrange
+    os_system = mocker.patch("koan.virt.vmw.os.system", return_value=0)
+
+    # Act
+    vmw.make_disk(0.5, "/var/lib/vmware/images/foo")
+
+    # Assert
+    assert "512Mb" in os_system.call_args[0][0]
+
+
 def test_make_vmx_writes_template(mocker):
     # Arrange
     mock_open = mocker.mock_open()

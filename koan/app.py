@@ -11,23 +11,21 @@ used with 'cobbler'. see manpage for usage.
 # SPDX-FileCopyrightText: Michael DeHaan <michael.dehaan AT gmail>
 
 import errno
+import math
 import os
 import random
 import re
 import shlex
 import shutil
-import socket
 import subprocess
 import sys
 import time
 import traceback
 from optparse import OptionParser
+from typing import Any, Dict, Tuple, cast
 
-from koan import configurator, utils
+from koan import utils
 from koan.cexceptions import InfoException
-
-COBBLER_REQUIRED = 1.300
-KOAN_CONF_DIR = "/var/lib/koan/config/"
 
 """
 koan --virt [--profile=webserver|--system=name] --server=hostname
@@ -37,7 +35,9 @@ koan --replace-self --profile=foo --server=hostname [--kexec]
 DISPLAY_PARAMS = [
     "name",
     "distro",
+    "distro_name",
     "profile",
+    "profile_name",
     "autoinst",
     "autoinstall_meta",
     "install_tree",
@@ -46,14 +46,132 @@ DISPLAY_PARAMS = [
     "netboot_enabled",
     "kernel_options",
     "repos",
-    "virt_ram",
-    "virt_disk",
-    "virt_disk_driver",
-    "virt_type",
-    "virt_path",
-    "virt_auto_boot",
-    "virt_pxe_boot",
+    "virt.ram",
+    "virt.disk_driver",
+    "virt.type",
+    "virt.path",
+    "virt.auto_boot",
+    "virt.pxe_boot",
 ]
+
+_VIRT_OPTION_FIELDS = (
+    "auto_boot",
+    "cpus",
+    "disk_driver",
+    "file_size",
+    "path",
+    "pxe_boot",
+    "ram",
+    "type",
+)
+
+_VIRT_OPTION_FIELD_TYPES: Dict[str, Tuple[type, ...]] = {
+    "auto_boot": (bool,),
+    "cpus": (int, float),
+    "disk_driver": (str,),
+    "file_size": (int, float),
+    "path": (str,),
+    "pxe_boot": (bool,),
+    "ram": (int, float),
+    "type": (str,),
+    "uefi": (bool,),
+}
+
+
+def _has_expected_virt_option_type(field: str, value: Any) -> bool:
+    expected = _VIRT_OPTION_FIELD_TYPES[field]
+    if expected == (int, float) and isinstance(value, bool):
+        # bool is a subclass of int in Python; a server sending True/False for a
+        # numeric field (cpus/file_size/ram) is still malformed.
+        return False
+    return isinstance(value, expected)
+
+
+_INCOMPATIBLE_SUFFIX = "; koan may be incompatible with this Cobbler server version."
+
+
+def _option_incompatibility(strict: bool, message: str) -> None:
+    """
+    Report a rendered Options object that doesn't have the shape koan expects: raise in
+    strict mode (the running operation needs these values), otherwise only warn.
+    """
+    message += _INCOMPATIBLE_SUFFIX
+    if strict:
+        raise InfoException(message)
+    print("warning: %s Ignoring the affected value(s)." % message)
+
+
+def _validate_virt_options(data: Dict[str, Any], strict: bool = True) -> None:
+    """
+    Check Cobbler >= 4.0's nested "virt" Options object (data["virt"]["ram"], ...).
+    Distro data has no "virt" key, which is fine.
+
+    An unexpected shape raises with ``strict`` (``--virt``, which consumes these values);
+    otherwise it only produces a warning.
+    """
+    virt = data.get("virt")
+    if virt is None:
+        return
+    if not isinstance(virt, dict):
+        _option_incompatibility(
+            strict,
+            "Unexpected type for rendered 'virt' property from Cobbler (expected dict, "
+            "got %s)" % type(virt).__name__,
+        )
+        return
+    virt = cast(Dict[str, Any], virt)
+    missing = [field for field in _VIRT_OPTION_FIELDS if field not in virt]
+    if missing:
+        _option_incompatibility(
+            strict,
+            "Cobbler server's rendered 'virt' options are missing expected field(s): %s"
+            % ", ".join(missing),
+        )
+    wrong_type = [
+        field
+        for field in _VIRT_OPTION_FIELDS
+        if field in virt and not _has_expected_virt_option_type(field, virt[field])
+    ]
+    if wrong_type:
+        details = ", ".join(
+            "%s (got %s)" % (field, type(virt[field]).__name__) for field in wrong_type
+        )
+        _option_incompatibility(
+            strict,
+            "Cobbler server's rendered 'virt' options have unexpected value type(s) "
+            "for field(s): %s" % details,
+        )
+
+
+_DNS_OPTION_FIELDS = ("name_servers", "name_servers_search")
+
+
+def _validate_dns_options(data: Dict[str, Any], strict: bool = True) -> None:
+    """
+    Check Cobbler >= 4.0's nested "dns" Options object (data["dns"]["name_servers"], ...).
+    Distro data has no "dns" key, which is fine.
+
+    An unexpected shape raises with ``strict`` (``--static-interface``, which consumes the
+    name servers); otherwise it only produces a warning.
+    """
+    dns = data.get("dns")
+    if dns is None:
+        return
+    if not isinstance(dns, dict):
+        _option_incompatibility(
+            strict,
+            "Unexpected type for rendered 'dns' property from Cobbler (expected dict, "
+            "got %s)" % type(dns).__name__,
+        )
+        return
+    dns = cast(Dict[str, Any], dns)
+    missing = [field for field in _DNS_OPTION_FIELDS if field not in dns]
+    if missing:
+        _option_incompatibility(
+            strict,
+            "Cobbler server's rendered 'dns' options are missing expected field(s): %s"
+            % ", ".join(missing),
+        )
 
 
 class Koan:
@@ -71,8 +189,6 @@ class Koan:
         self.list_systems = None
         self.is_virt = None
         self.is_update_files = None
-        self.is_update_config = None
-        self.summary = None
         self.is_replace = None
         self.is_display = None
         self.port = None
@@ -120,7 +236,6 @@ class Koan:
             self.is_update_files,
             self.is_display,
             self.list_items,
-            self.is_update_config,
         ):
             if x:
                 found = found + 1
@@ -213,8 +328,6 @@ class Koan:
                 self.replace()
         elif self.is_update_files:
             self.update_files()
-        elif self.is_update_config:
-            self.update_config()
         else:
             self.display()
 
@@ -250,28 +363,29 @@ class Koan:
         Determine the name of the cobbler system record that
         matches this MAC address.
         """
-        systems = self.get_data("systems")
         my_netinfo = utils.get_network_info()
-        my_interfaces = my_netinfo.keys()
         mac_criteria = []
         ip_criteria = []
-        for my_interface in my_interfaces:
-            mac_criteria.append(my_netinfo[my_interface]["mac_address"].upper())
-            ip_criteria.append(my_netinfo[my_interface]["ip_address"])
+        for my_interface in my_netinfo.values():
+            mac_criteria.append(my_interface["mac_address"].upper())
+            ip_criteria.append(my_interface["ip_address"])
 
+        # Cobbler >= 4.0 keeps network interfaces as separate items that point back
+        # at their system by uid; get_systems() no longer carries an "interfaces" key.
+        system_names = {
+            system["uid"]: system["name"] for system in self.get_data("systems")
+        }
         detected_systems = []
-        systems = self.get_data("systems")
-        for system in systems:
-            obj_name = system["name"]
-            for obj_iname, obj_interface in system["interfaces"].items():
-                mac = obj_interface["mac_address"].upper()
-                ip = obj_interface["ip_address"].upper()
-                for my_mac in mac_criteria:
-                    if mac == my_mac:
-                        detected_systems.append(obj_name)
-                for my_ip in ip_criteria:
-                    if ip == my_ip:
-                        detected_systems.append(obj_name)
+        for obj_interface in self.get_data("network_interfaces"):
+            obj_name = system_names.get(obj_interface.get("system_uid"))
+            if obj_name is None:
+                continue
+            mac = (utils.nested_get(obj_interface, "mac_address") or "").upper()
+            ip = utils.nested_get(obj_interface, "ipv4", "address")
+            if mac and mac in mac_criteria:
+                detected_systems.append(obj_name)
+            if ip and ip in ip_criteria:
+                detected_systems.append(obj_name)
 
         detected_systems = utils.uniqify(detected_systems)
 
@@ -321,20 +435,31 @@ class Koan:
                 profile_data["autoinst"] = profile_data["kickstart"]
 
         if "autoinst" in profile_data:
+            # Cobbler >= 4.0 renders "autoinst" as a Template item dict, which doesn't say
+            # where to fetch the rendered content, so build the /cblr/svc URL for it.
+            is_template_object = isinstance(profile_data["autoinst"], dict)
+
             # fix URLs
             if (
-                profile_data["autoinst"][0] == "/"
+                is_template_object
+                or profile_data["autoinst"][0] == "/"
                 or os.path.dirname(profile_data["autoinst"]) == ""
             ):
                 if not self.system:
-                    profile_data["autoinst"] = "http://%s/cblr/svc/op/ks/profile/%s" % (
-                        profile_data["http_server"],
-                        profile_data["name"],
+                    profile_data["autoinst"] = (
+                        "http://%s/cblr/svc/op/autoinstall/profile/%s"
+                        % (
+                            profile_data["http_server"],
+                            profile_data["name"],
+                        )
                     )
                 else:
-                    profile_data["autoinst"] = "http://%s/cblr/svc/op/ks/system/%s" % (
-                        profile_data["http_server"],
-                        profile_data["name"],
+                    profile_data["autoinst"] = (
+                        "http://%s/cblr/svc/op/autoinstall/system/%s"
+                        % (
+                            profile_data["http_server"],
+                            profile_data["name"],
+                        )
                     )
 
             # If breed is ubuntu/debian we need to source the install tree differently
@@ -366,7 +491,7 @@ class Koan:
             # ensure we have a good virt type choice and know where
             # to download the kernel/initrd
             if self.virt_type is None:
-                self.virt_type = self.safe_load(profile_data, "virt_type", default=None)
+                self.virt_type = utils.nested_get(profile_data, "virt", "type")
             if self.virt_type is None or self.virt_type == "":
                 self.virt_type = "auto"
 
@@ -481,9 +606,9 @@ class Koan:
         try:
             if profile_data["autoinst"][:4] == "http":
                 if not self.system:
-                    url_fmt = "http://%s/cblr/svc/op/ks/profile/%s"
+                    url_fmt = "http://%s/cblr/svc/op/autoinstall/profile/%s"
                 else:
-                    url_fmt = "http://%s/cblr/svc/op/ks/system/%s"
+                    url_fmt = "http://%s/cblr/svc/op/autoinstall/system/%s"
                 url = url_fmt % (profile_data["http_server"], profile_data["name"])
             else:
                 url = profile_data["autoinst"]
@@ -536,7 +661,18 @@ class Koan:
         """
 
         try:
-            tree = profile_data["autoinstall_meta"]["tree"]
+            raw_autoinstall_meta = profile_data["autoinstall_meta"]
+            if isinstance(raw_autoinstall_meta, dict):
+                meta = raw_autoinstall_meta
+            else:
+                # Rendered data flattens autoinstall_meta into a "key=value ..." string,
+                # already merged over distro -> profile -> system.
+                meta = utils.input_string_or_dict(raw_autoinstall_meta)
+            if "tree" not in meta:
+                # Nothing set anywhere in the chain that got rendered (e.g. a
+                # subprofile, whose rendered "distro" is ""): ask the distro itself.
+                meta = self._lookup_distro(profile_data).get("autoinstall_meta") or {}
+            tree = meta["tree"]
             tree_re = re.compile("(https?|ftp|nfs):")
             # Next check for installation tree on remote server
             if tree_re.match(tree):
@@ -552,7 +688,7 @@ class Koan:
                 print("install_tree:", profile_data["install_tree"])
             else:
                 print("warning: autoinst found but no install_tree found")
-        except:
+        except (KeyError, TypeError):
             if profile_data["breed"] == "suse":
                 options = profile_data["kernel_options"].split(" ")
                 for opt in options:
@@ -574,8 +710,13 @@ class Koan:
     def display(self):
         def after_download(self, profile_data):
             for x in DISPLAY_PARAMS:
-                if x in profile_data:
-                    value = profile_data[x]
+                # Dotted names address nested Options objects, e.g. "virt.ram".
+                value: Any = profile_data
+                for key in x.split("."):
+                    if not isinstance(value, dict) or key not in value:
+                        break
+                    value = cast(Dict[str, Any], value)[key]
+                else:
                     if x == "kernel_options":
                         value = self.calc_kernel_args(profile_data)
                     print("%20s  : %s" % (x, value))
@@ -654,92 +795,6 @@ class Koan:
             utils.subprocess_call(cmd)
 
         return True
-
-    def update_config(self):
-        """
-        Contact the cobbler server and update the system configuration using
-        cobbler's built-in configuration management. Configs are based on
-        a combination of mgmt-classes assigned to the system, profile, and
-        distro.
-        """
-        hostname = socket.gethostname()
-        server = self.xmlrpc_server
-        try:
-            config = server.get_config_data(hostname)
-        except:
-            traceback.print_exc()
-            self.connect_fail()
-
-        default_config_filename = "localconfig.json"
-        node_config_data = KOAN_CONF_DIR + default_config_filename
-        if os.path.isfile(node_config_data):
-            timestamp = utils.generate_timestamp()
-            old_node_config_data = "".join(
-                (KOAN_CONF_DIR, timestamp, "_", default_config_filename)
-            )
-            shutil.copyfile(node_config_data, old_node_config_data)
-        f = open(node_config_data, "w")
-        f.write(config)
-        f.close()
-
-        print("- Starting configuration run for %s" % (hostname))
-        runtime_start = time.time()
-        configure = configurator.KoanConfigure(config)
-        stats = configure.run()
-        runtime_end = time.time()
-
-        if self.summary:
-            pstats = (
-                stats["pkg"]["nsync"],
-                stats["pkg"]["osync"],
-                stats["pkg"]["fail"],
-                stats["pkg"]["runtime"],
-            )
-            dstats = (
-                stats["dir"]["nsync"],
-                stats["dir"]["osync"],
-                stats["dir"]["fail"],
-                stats["dir"]["runtime"],
-            )
-            fstats = (
-                stats["files"]["nsync"],
-                stats["files"]["osync"],
-                stats["files"]["fail"],
-                stats["files"]["runtime"],
-            )
-
-            nsync = pstats[0] + dstats[0] + fstats[0]
-            osync = pstats[1] + dstats[1] + fstats[1]
-            fail = pstats[2] + dstats[2] + fstats[2]
-
-            total_resources = nsync + osync + fail
-            total_runtime = runtime_end - runtime_start
-
-            print("")
-            print("\tResource Report")
-            print("\t-------------------------")
-            print("\t    In Sync: %d" % nsync)
-            print("\tOut of Sync: %d" % osync)
-            print("\t       Fail: %d" % fail)
-            print("\t-------------------------")
-            print("\tTotal Resources: %d" % total_resources)
-            print("\t  Total Runtime: %.02f" % total_runtime)
-
-            for status in ["repos_status"]:
-                if status in stats:
-                    print("")
-                    print("\t%s" % status)
-                    print("\t-------------------------")
-                    print("\t%s" % stats[status])
-                    print("\t-------------------------")
-
-            print("")
-            print("\tResource |In Sync|OO Sync|Failed|Runtime")
-            print("\t----------------------------------------")
-            print("\t      Packages:  %d      %d    %d     %.02f" % pstats)
-            print("\t   Directories:  %d      %d    %d     %.02f" % dstats)
-            print("\t         Files:  %d      %d    %d     %.02f" % fstats)
-            print("")
 
     def kexec_replace(self):
         """
@@ -1076,17 +1131,77 @@ EOF
             "Could not communicate with %s:%s" % (self.server, self.port)
         )
 
+    def _resolve_uid(self, items, name):
+        """
+        Resolve an item name to its uid: Cobbler >= 4.0's get_*_as_rendered() look items up
+        by uid only and silently return {} for a name.
+        """
+        for item in items:
+            if item.get("name") == name:
+                return item.get("uid", name)
+        return name
+
+    def _lookup_distro(self, profile_data):
+        """
+        Fetch the resolved distro a rendered profile/system belongs to, or ``{}``.
+
+        Cobbler >= 4.0 references the distro by uid. For a subprofile (or a system on one)
+        ``distro`` and ``distro_name`` render as ``""``, so walk up the profile parents.
+        """
+        distro_uid = profile_data.get("distro")
+        if not distro_uid:
+            if profile_data.get("obj_type") == "system":
+                profile_uid = profile_data.get("profile")
+            else:
+                profile_uid = profile_data.get("uid")
+            for _ in range(10):
+                if not profile_uid:
+                    break
+                profile = self.xmlrpc_server.get_profile(profile_uid, False, False)
+                if not isinstance(profile, dict):
+                    break
+                if profile.get("distro"):
+                    distro_uid = profile["distro"]
+                    break
+                profile_uid = profile.get("parent")
+        if not distro_uid:
+            return {}
+        distro = self.xmlrpc_server.get_distro(distro_uid, False, True)
+        if not isinstance(distro, dict):
+            return {}
+        return distro
+
+    def _distro_name(self, profile_data):
+        """
+        The name Cobbler publishes the distro's kernel/initrd under (images/<name>/).
+        """
+        name = profile_data.get("distro_name") or self._lookup_distro(profile_data).get(
+            "name"
+        )
+        if not name:
+            raise InfoException(
+                "Could not determine the distro for this profile/system; cannot build "
+                "kernel/initrd download URLs"
+            )
+        return name
+
     def get_data(self, what, name=None):
         try:
             if what[-1] == "s":
                 data = getattr(self.xmlrpc_server, "get_%s" % what)()
             else:
-                data = getattr(self.xmlrpc_server, "get_%s_as_rendered" % what)(name)
+                items = getattr(self.xmlrpc_server, "get_%ss" % what)()
+                uid = self._resolve_uid(items, name)
+                data = getattr(self.xmlrpc_server, "get_%s_as_rendered" % what)(uid)
         except:
             traceback.print_exc()
             self.connect_fail()
         if data == {}:
             raise InfoException("No entry/entries found")
+        if what in ("profile", "system", "image"):
+            # Validate strictly only what the running operation actually consumes.
+            _validate_virt_options(data, strict=bool(self.is_virt))
+            _validate_dns_options(data, strict=self.static_interface is not None)
         return data
 
     def get_ips(self, strdata):
@@ -1124,7 +1239,6 @@ EOF
         what kernel and initrd to download, and save them locally.
         """
         os.chdir(download_root)
-        distro = self.safe_load(profile_data, "distro")
         kernel = self.safe_load(profile_data, "kernel")
         initrd = self.safe_load(profile_data, "initrd")
         kernel_short = os.path.basename(kernel)
@@ -1132,7 +1246,8 @@ EOF
         kernel_save = "%s/%s_koan" % (download_root, kernel_short)
         initrd_save = "%s/%s_koan" % (download_root, initrd_short)
 
-        if self.server:
+        if self.server and (kernel[0] == "/" or initrd[0] == "/"):
+            distro = self._distro_name(profile_data)
             if kernel[0] == "/":
                 kernel = "http://%s/cobbler/images/%s/%s" % (
                     profile_data["http_server"],
@@ -1204,12 +1319,20 @@ EOF
                 )
             else:
                 interface_data = self.safe_load(interfaces, interface_name)
+            if not isinstance(interface_data, dict):
+                raise InfoException(
+                    "Interface %s not found on this Cobbler system" % interface_name
+                )
 
-            ip = self.safe_load(interface_data, "ip_address")
-            netmask = self.safe_load(interface_data, "netmask")
-            gateway = self.safe_load(pd, "gateway")
-            dns = self.safe_load(pd, "name_servers")
-            hostname = self.safe_load(interface_data, "dns_name")
+            # Cobbler >= 4.0 nests a rendered interface's addresses under its "ipv4"
+            # and "dns" options; the system-level gateway is only a fallback.
+            ip = utils.nested_get(interface_data, "ipv4", "address")
+            netmask = utils.nested_get(interface_data, "ipv4", "netmask")
+            gateway = utils.nested_get(
+                interface_data, "ipv4", "default_gateway"
+            ) or utils.nested_get(pd, "gateway")
+            dns = utils.nested_get(pd, "dns", "name_servers")
+            hostname = utils.nested_get(interface_data, "dns", "name")
 
             if breed == "debian" or breed == "ubuntu":
                 hostname = self.safe_load(pd, "hostname")
@@ -1258,11 +1381,17 @@ EOF
                             binary_str += bin(int(octet))[2:].zfill(8)
                         return str(len(binary_str.rstrip("0")))
 
+                    if netmask is None:
+                        raise InfoException(
+                            "Interface %s has an IPv4 address but no netmask"
+                            % interface_name
+                        )
+                    # dracut's ip= takes empty fields for an unset gateway/hostname.
                     hashv["ip"] = "%s::%s:%s:%s:%s:none" % (
                         ip,
-                        gateway,
+                        gateway or "",
                         get_cidr(netmask),
-                        hostname,
+                        hostname or "",
                         interface_name,
                     )
                 else:
@@ -1281,12 +1410,14 @@ EOF
                     pass
                 else:
                     hashv["gateway"] = gateway
-            if dns is not None:
+            if dns:
                 if newdracut:
                     if os_version[0:4] == "rhel" and int(os_version[4]) == 7:
                         hashv["nameserver"] = dns[0]
-                    else:
+                    elif "ip" in hashv:
                         hashv["ip"] += ":" + ":".join(dns[0:2])
+                    else:
+                        hashv["nameserver"] = dns[0]
                 elif breed == "suse":
                     hashv["nameserver"] = dns[0]
                 elif breed == "debian" or breed == "ubuntu":
@@ -1506,7 +1637,7 @@ EOF
         if override_autoboot:
             return True
 
-        autoboot = self.safe_load(data, "virt_auto_boot", 0)
+        autoboot = utils.nested_get(data, "virt", "auto_boot") or 0
         autoboot = str(autoboot).lower()
 
         if autoboot in ["1", "true", "y", "yes"]:
@@ -1518,7 +1649,7 @@ EOF
         if override_pxeboot:
             return True
 
-        pxeboot = self.safe_load(data, "virt_pxe_boot", 0)
+        pxeboot = utils.nested_get(data, "virt", "pxe_boot") or 0
         pxeboot = str(pxeboot).lower()
 
         if pxeboot in ["1", "true", "y", "yes"]:
@@ -1529,7 +1660,9 @@ EOF
     def calc_virt_filesize(self, data, default_filesize=0):
 
         # MAJOR FIXME: are there overrides?
-        size = self.safe_load(data, "virt_file_size", "xen_file_size", 0)
+        size = utils.nested_get(data, "virt", "file_size")
+        if size is None:
+            size = 0
 
         tokens = str(size).split(",")
         accum = []
@@ -1542,20 +1675,21 @@ EOF
         Assign a virt filesize if none is given in the profile.
         """
 
-        err = False
+        # Cobbler renders file_size as a float (GB), e.g. "12.0". Keep fractional sizes,
+        # but return whole numbers as int so command lines show "12", not "12.0".
         try:
-            int(size)
-        except:
-            err = True
-        if size is None or size == "":
-            err = True
-        if err:
+            value = float(size)
+        except (TypeError, ValueError):
+            value = math.nan
+        if not math.isfinite(value):
             print("invalid file size specified, using defaults")
             return default_filesize
-        return int(size)
+        if value.is_integer():
+            return int(value)
+        return value
 
     def calc_virt_drivers(self, data):
-        driver = self.safe_load(data, "virt_disk_driver", default="raw")
+        driver = utils.nested_get(data, "virt", "disk_driver") or "raw"
 
         tokens = driver.split(",")
         accum = []
@@ -1575,7 +1709,9 @@ EOF
         """
         Assign a virt ram size if none is given in the profile.
         """
-        size = self.safe_load(data, "virt_ram", "xen_ram", 0)
+        size = utils.nested_get(data, "virt", "ram")
+        if size is None:
+            size = 0
         err = False
         try:
             int(size)
@@ -1592,7 +1728,9 @@ EOF
         """
         Assign virtual CPUs if none is given in the profile.
         """
-        size = self.safe_load(data, "virt_cpus", default=default_cpus)
+        size = utils.nested_get(data, "virt", "cpus")
+        if size is None:
+            size = default_cpus
         try:
             isize = int(size)
         except:
@@ -1641,7 +1779,7 @@ EOF
 
         if location is None:
             # no explicit CLI override, what did the cobbler server say?
-            location = self.safe_load(pd, "virt_path", default=None)
+            location = utils.nested_get(pd, "virt", "path")
 
         if location is None or location == "":
             # not set in cobbler either? then assume reasonable defaults

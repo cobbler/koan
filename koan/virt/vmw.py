@@ -6,6 +6,7 @@ Virtualization installation functions.
 # SPDX-FileCopyrightText: Copyright 2007-2008 Red Hat, Inc and Others.
 # SPDX-FileCopyrightText: Michael DeHaan <michael.dehaan AT gmail>
 
+import math
 import os
 
 from koan.cexceptions import InfoException, VirtCreateException
@@ -46,7 +47,13 @@ memsize = "%(MEMORY)s"
 
 
 def make_disk(disksize, image):
-    cmd = "vmware-vdiskmanager -c -a lsilogic -s %sGb -t 0 %s" % (disksize, image)
+    size = float(disksize)
+    if size.is_integer():
+        size_arg = "%dGb" % size
+    else:
+        # vmware-vdiskmanager only takes whole numbers; express fractional GB in MB.
+        size_arg = "%dMb" % math.ceil(size * 1024)
+    cmd = "vmware-vdiskmanager -c -a lsilogic -s %s -t 0 %s" % (size_arg, image)
     print("- %s" % cmd)
     rc = os.system(cmd)
     if rc != 0:

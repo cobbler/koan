@@ -1,6 +1,7 @@
 import os
 
 import pytest
+from pytest_mock import MockerFixture
 
 from koan.cexceptions import OVZCreateException
 from koan.virt import openvz
@@ -9,24 +10,68 @@ VZCFGVALIDATE = "/usr/sbin/vzcfgvalidate"
 VZCTL = "/usr/sbin/vzctl"
 
 
-def _base_kwargs(autoinstall_meta=None, virt_auto_boot="1"):
+def _base_kwargs(
+    autoinstall_meta=None, virt_auto_boot="1", name_servers=None, interfaces=None
+):
+    # Cobbler 4 rendered system data: autoinstall_meta is flattened to a "k=v" string
+    # and interface addresses are nested under each interface's "ipv4" option.
     if autoinstall_meta is None:
-        autoinstall_meta = [("vz_ctid", "101")]
+        autoinstall_meta = "vz_ctid=101"
+    if name_servers is None:
+        name_servers = ["8.8.8.8", "8.8.4.4"]
+    if interfaces is None:
+        interfaces = {"eth0": {"ipv4": {"address": "192.168.1.10"}}}
     return {
         "name": "testvm",
         "profile_data": {
             "autoinst": "http://server.example.com/autoinst.ks",
             "breed": "redhat",
             "hostname": "test-host",
-            "ip_address_eth0": "192.168.1.10",
-            "name_servers": ["8.8.8.8", "8.8.4.4"],
-            "virt_file_size": "10",
-            "virt_ram": "512",
-            "virt_cpus": "2",
-            "virt_auto_boot": virt_auto_boot,
+            "interfaces": interfaces,
+            "dns": {"name_servers": name_servers, "name_servers_search": []},
+            "virt": {
+                "file_size": 10.0,
+                "ram": 512,
+                "cpus": 2,
+                "auto_boot": virt_auto_boot,
+            },
             "autoinstall_meta": autoinstall_meta,
         },
     }
+
+
+def _written_config(mocker, **kwargs):
+    mocker.patch("koan.virt.openvz.os.path.exists", return_value=True)
+    mock_open = mocker.patch("builtins.open", mocker.mock_open())
+    mocker.patch("koan.virt.openvz.os.system", side_effect=[0, 0])
+    mocker.patch("koan.virt.openvz._install_container_tree")
+
+    openvz.start_install(**_base_kwargs(**kwargs))
+
+    return [call.args[0] for call in mock_open().write.call_args_list]
+
+
+def test_config_contains_eth0_ipv4_address(mocker):
+    written = _written_config(mocker)
+
+    assert 'IP_ADDRESS="192.168.1.10"\n' in written
+    assert 'NAMESERVER="8.8.8.8"\n' in written
+
+
+def test_empty_name_servers_writes_empty_nameserver(mocker):
+    # Cobbler 4 always renders name_servers, usually as [].
+    written = _written_config(mocker, name_servers=[])
+
+    assert 'NAMESERVER=""\n' in written
+
+
+def test_missing_eth0_ipv4_raises(mocker):
+    mocker.patch("koan.virt.openvz.os.path.exists", return_value=True)
+
+    with pytest.raises(OVZCreateException, match="eth0"):
+        openvz.start_install(
+            **_base_kwargs(interfaces={"eth0": {"ipv4": {"address": ""}}})
+        )
 
 
 @pytest.mark.parametrize(
@@ -58,14 +103,14 @@ def test_missing_vz_ctid_raises(mocker):
         OVZCreateException,
         match=r'Mandatory "vz_ctid" parameter not found in autoinstall_meta!',
     ):
-        openvz.start_install(**_base_kwargs(autoinstall_meta=[]))
+        openvz.start_install(**_base_kwargs(autoinstall_meta=""))
 
 
 def test_invalid_ctid_returns_1_and_prints_message(mocker, capsys):
     mocker.patch("koan.virt.openvz.os.path.exists", return_value=True)
 
     result = openvz.start_install(
-        **_base_kwargs(autoinstall_meta=[("vz_ctid", "not-a-number")])
+        **_base_kwargs(autoinstall_meta="vz_ctid=not-a-number")
     )
 
     assert result == 1
@@ -129,7 +174,7 @@ def test_onboot_override_from_autoinstall_meta(mocker):
 
     openvz.start_install(
         **_base_kwargs(
-            autoinstall_meta=[("vz_ctid", "101"), ("vz_onboot", "no")],
+            autoinstall_meta="vz_ctid=101 vz_onboot=no",
             virt_auto_boot="1",
         )
     )
@@ -597,3 +642,10 @@ def test_install_container_tree_decodes_bytes_kickstart(mocker):
     )
 
     mock_tune.assert_called_once_with("/vz/private/101", "$6$hash")
+
+
+def test_start_install_reads_nested_virt_options(mocker: MockerFixture) -> None:
+    written = _written_config(mocker)
+
+    assert 'PHYSPAGES="0:512M"\n' in written
+    assert 'CPUS="2"\n' in written
