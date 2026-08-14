@@ -840,6 +840,100 @@ def test_virt_net_install_passes_nested_virt_to_create_func(
     assert not any(key.startswith("virt_") for key in passed_profile_data)
 
 
+def test_virt_net_install_virt_clone_image_skips_disk_creation(
+    mocker: MockerFixture,
+) -> None:
+    # virt-clone boots the existing "file" as its disk. virt_file_size always has a value
+    # (5.0 by default), so it must not lead to an extra disk.
+    k = Koan()
+    k.image = "my-image"
+    k.virt_type = "kvm"
+    k.virt_bridge = None
+    k.virt_auto_boot = False
+    k.virt_pxe_boot = False
+    k.qemu_disk_type = None
+    k.qemu_net_type = None
+    k.qemu_machine_type = None
+    k.virtinstall_wait = True
+    k.virtinstall_noreboot = False
+    k.virtinstall_osimport = False
+    k.gfx_type = None
+    k.should_poll = False
+
+    profile_data: Dict[str, Any] = {
+        "name": "myguest",
+        "image_type": "virt-clone",
+        "file": "/var/lib/libvirt/images/appliance.qcow2",
+        "virt": _nested_virt_options(),
+    }
+
+    mocker.patch.object(k, "load_virt_modules")
+    create_func = MagicMock(return_value="ok")
+    mocker.patch.object(k, "virt_choose", return_value=(None, create_func, True, None))
+
+    # Act
+    k.virt_net_install(profile_data)
+
+    # Assert
+    kwargs = create_func.call_args.kwargs
+    assert kwargs["disks"] == []
+
+
+def _disk_calc_koan(mocker: MockerFixture, virt_type: str) -> Koan:
+    k = Koan()
+    k.virt_type = virt_type
+    k.virt_bridge = None
+    k.virt_auto_boot = False
+    k.virt_pxe_boot = False
+    k.qemu_disk_type = None
+    k.qemu_net_type = None
+    k.qemu_machine_type = None
+    k.virtinstall_wait = True
+    k.virtinstall_noreboot = False
+    k.virtinstall_osimport = False
+    k.gfx_type = None
+    k.should_poll = False
+    mocker.patch.object(k, "load_virt_modules")
+    mocker.patch.object(
+        k, "virt_choose", return_value=(None, MagicMock(return_value="ok"), True, None)
+    )
+    return k
+
+
+@pytest.mark.parametrize(
+    "virt_type,image,image_type",
+    [
+        # virt-clone boots the existing image; openvz builds a container, no disks.
+        ("kvm", "my-image", "virt-clone"),
+        ("openvz", None, None),
+    ],
+)
+def test_virt_net_install_skips_disk_calculations_when_no_disks_are_built(
+    mocker: MockerFixture, virt_type: str, image: Any, image_type: Any
+) -> None:
+    # Arrange
+    # calc_virt_path() has side effects (makedirs, lvcreate, aborting on an existing
+    # file) that must not run when the disk list is thrown away.
+    k = _disk_calc_koan(mocker, virt_type)
+    k.image = image
+    calc_path = mocker.patch.object(k, "calc_virt_path")
+    calc_size = mocker.patch.object(k, "calc_virt_filesize")
+    calc_drivers = mocker.patch.object(k, "calc_virt_drivers")
+    profile_data: Dict[str, Any] = {
+        "name": "myguest",
+        "image_type": image_type,
+        "virt": _nested_virt_options(path="vg0"),
+    }
+
+    # Act
+    k.virt_net_install(profile_data)
+
+    # Assert
+    calc_path.assert_not_called()
+    calc_size.assert_not_called()
+    calc_drivers.assert_not_called()
+
+
 def test_calc_virt_mac_not_virt_returns_none() -> None:
     # Arrange
     k = Koan()

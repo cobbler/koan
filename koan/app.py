@@ -1504,13 +1504,23 @@ EOF
         ram = self.calc_virt_ram(pd)
 
         vcpus = self.calc_virt_cpus(pd)
-        path_list = self.calc_virt_path(pd, virtname)
-        size_list = self.calc_virt_filesize(pd)
-        driver_list = self.calc_virt_drivers(pd)
+        # Disk paths/sizes/drivers are only computed for installs that actually build
+        # disks: calc_virt_path() has side effects (creating the default image dir,
+        # lvcreate for an LVM volume group, aborting on an existing file).
+        disks: Optional[List[List[Any]]]
         if self.virt_type == "openvz":
             disks = None
+        elif self.image is not None and pd.get("image_type") == "virt-clone":
+            # A virt-clone image boots from the existing image file (the first --disk in
+            # build_commandline's "import" mode). Cobbler's virt_file_size always has a
+            # value, so the default path would attach a second, unwanted disk.
+            disks = []
         else:
-            disks = self.merge_disk_data(path_list, size_list, driver_list)
+            disks = self.merge_disk_data(
+                self.calc_virt_path(pd, virtname),
+                self.calc_virt_filesize(pd),
+                self.calc_virt_drivers(pd),
+            )
         virt_auto_boot = self.calc_virt_autoboot(pd, self.virt_auto_boot)
         virt_pxe_boot = self.calc_virt_pxeboot(pd, self.virt_pxe_boot)
 

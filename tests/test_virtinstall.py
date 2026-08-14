@@ -121,6 +121,8 @@ class KoanVirtInstallTest(unittest.TestCase):
         )
 
     def testQemuCDROM(self) -> None:
+        # An unset os_version must become "--os-variant generic": modern virt-install
+        # requires an OS name and ignores --os-type.
         cmd = build_commandline(
             "qemu:///system",
             name="foo",
@@ -142,7 +144,7 @@ class KoanVirtInstallTest(unittest.TestCase):
             (
                 "virt-install --connect qemu:///system --name foo --ram 256 "
                 "--vcpus 1 --nographics --virt-type qemu --machine pc --hvm --cdrom /some/cdrom/path.iso "
-                "--os-type windows --disk path=/tmp/foo1.img,size=8 "
+                "--os-variant generic --disk path=/tmp/foo1.img,size=8 "
                 "--disk path=/dev/foo1 --network bridge=br0 "
                 "--wait 0 --noautoconsole"
             ),
@@ -317,6 +319,44 @@ def test_sanitize_nics_skips_bond_bridge_and_vlan_interfaces() -> None:
     assert result == [("br1", "dd:dd:dd:dd:dd:dd")]
 
 
+def test_sanitize_nics_network_count_stub_falls_back_to_profile_bridge() -> None:
+    """
+    Without an "interfaces" dict (e.g. Images), the network_count stub NICs must use
+    the profile bridge, not end up as "bridge=None".
+    """
+    result = _sanitize_nics(None, None, "virbr0", 2)
+
+    assert result == [("virbr0", None), ("virbr0", None)]
+
+
+def test_build_commandline_import_uses_os_variant_not_deprecated_os_type() -> None:
+    """
+    An image import without os_version (Cobbler Images don't require one) must use
+    "--os-variant", not "--os-type". Also checks the stub NIC bridge fallback above
+    end to end.
+    """
+    cmd = build_commandline(
+        "import",
+        name="foo",
+        ram=512,
+        vcpus=1,
+        disks=[],
+        profile_data={
+            "breed": "suse",
+            "file": "/var/lib/libvirt/images/appliance.qcow2",
+            "network_count": 1,
+            "virt_bridge": "virbr0",
+        },
+    )
+
+    cmd = " ".join(cmd)
+    assert "--os-variant" in cmd
+    assert "--os-type" not in cmd
+    assert "bridge=None" not in cmd
+    assert "bridge=virbr0" in cmd
+    assert cmd.count("--disk") == 1  # only the imported file, no synthesized extra disk
+
+
 def test_build_commandline_fractional_disk_size() -> None:
     cmd = build_commandline(
         "xen:///",
@@ -335,3 +375,39 @@ def test_build_commandline_fractional_disk_size() -> None:
     )
 
     assert "--disk path=/tmp/foo1.img,size=0.5" in " ".join(cmd)
+
+
+def _suse_import_cmd(os_version: Any) -> str:
+    return " ".join(
+        build_commandline(
+            "import",
+            name="foo",
+            ram=512,
+            vcpus=1,
+            disks=[],
+            profile_data={
+                "breed": "suse",
+                "os_version": os_version,
+                "file": "/var/lib/libvirt/images/appliance.qcow2",
+                "network_count": 1,
+                "virt_bridge": "virbr0",
+            },
+        )
+    )
+
+
+@pytest.mark.parametrize("os_version", [None, ""])
+def test_build_commandline_suse_missing_os_version_uses_generic(
+    monkeypatch: pytest.MonkeyPatch, os_version: Any
+) -> None:
+    monkeypatch.setattr(koan.virtinstall, "supported_variants", {"generic", "sles11"})
+
+    assert "--os-variant generic " in _suse_import_cmd(os_version)
+
+
+def test_build_commandline_suse_explicit_generic_maps_to_sles11(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(koan.virtinstall, "supported_variants", {"generic", "sles11"})
+
+    assert "--os-variant sles11 " in _suse_import_cmd("generic")

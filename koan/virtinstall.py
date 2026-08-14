@@ -110,13 +110,15 @@ def _sanitize_nics(
     ret: List[Tuple[Optional[str], Optional[str]]] = []
 
     if network_count is not None and not nics:
-        # Fill in some stub nics so we can take advantage of the loop logic
+        # Fill in some stub nics so we can take advantage of the loop logic. "virt_bridge"
+        # must be "" (an unset bridge), not None: only "" falls back to profile_bridge
+        # below, None would end up as "--network bridge=None".
         nics = {}
         for i in range(int(network_count)):
             nics["foo%s" % i] = {
                 "interface_type": "na",
                 "mac_address": None,
-                "virt_bridge": None,
+                "virt_bridge": "",
             }
 
     if not nics:
@@ -399,43 +401,41 @@ def build_commandline(
                     cmd += '--extra-args="%s" ' % extra
 
     if breed and breed != "other":
-        if os_version and os_version != "other":
-            if breed == "suse":
-                suse_version_re = re.compile(r"^(opensuse[0-9]+)\.([0-9]+)$")
-                suse_match = suse_version_re.match(os_version)
-                if suse_match:
-                    os_version = suse_match.groups()[0]
-                elif os_version == "generic":
-                    os_version = "sles11"
-                elif os_version.endswith("generic"):
-                    os_version = os_version.replace("generic", "")
+        # Modern virt-install requires --os-variant (--os-type is a no-op), so a missing
+        # os_version becomes "generic". Only an explicitly configured suse "generic" maps
+        # to sles11 below.
+        explicit_generic = os_version == "generic"
+        if not os_version or os_version == "other":
+            os_version = "generic"
 
-            # make sure virt-install knows about our os_version,
-            # otherwise default it to generic
-            # found = False
-            if os_version in supported_variants:
-                pass  # os_version is correct
-            elif os_version + ".0" in supported_variants:
-                # osinfo based virt-install only knows about major.minor
-                # variants, not just major variants like it used to. Default
-                # to major.0 variant in that case. Lack of backwards
-                # compatibility in virt-install grumble grumble.
-                os_version = os_version + ".0"
-            else:
-                os_version = "generic"
-                print(
-                    "- warning: virt-install doesn't know this os_version, defaulting to %s"
-                    % os_version
-                )
-            cmd += "--os-variant %s " % os_version
+        if breed == "suse":
+            suse_version_re = re.compile(r"^(opensuse[0-9]+)\.([0-9]+)$")
+            suse_match = suse_version_re.match(os_version)
+            if suse_match:
+                os_version = suse_match.groups()[0]
+            elif explicit_generic:
+                os_version = "sles11"
+            elif os_version.endswith("generic"):
+                os_version = os_version.replace("generic", "")
+
+        # make sure virt-install knows about our os_version,
+        # otherwise default it to generic
+        # found = False
+        if os_version in supported_variants:
+            pass  # os_version is correct
+        elif os_version + ".0" in supported_variants:
+            # osinfo based virt-install only knows about major.minor
+            # variants, not just major variants like it used to. Default
+            # to major.0 variant in that case. Lack of backwards
+            # compatibility in virt-install grumble grumble.
+            os_version = os_version + ".0"
         else:
-            distro = "unix"
-            if breed in ["debian", "suse", "redhat"]:
-                distro = "linux"
-            elif breed in ["windows"]:
-                distro = "windows"
-
-            cmd += "--os-type %s " % distro
+            os_version = "generic"
+            print(
+                "- warning: virt-install doesn't know this os_version, defaulting to %s"
+                % os_version
+            )
+        cmd += "--os-variant %s " % os_version
 
     if importpath:
         # This needs to be the first disk for import to work
