@@ -47,6 +47,13 @@ class Register:
         reg_info: Dict[str, Any] = {}
         print("- gathering network info")
         netinfo = utils.get_network_info()
+        # "?" is get_network_info()'s display-only "unknown" sentinel; Cobbler expects ""
+        # for "no address/netmask".
+        for iface in netinfo.values():
+            if iface.get("ip_address") == "?":
+                iface["ip_address"] = ""
+            if iface.get("netmask") == "?":
+                iface["netmask"] = ""
         reg_info["interfaces"] = netinfo
         print("- checking hostname")
         sysname = ""
