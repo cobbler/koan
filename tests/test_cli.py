@@ -134,19 +134,18 @@ def test_main_graphics_explicit_value_is_passed_through(mocker: MockerFixture) -
 
 
 def test_main_nogfx_alone_sets_gfx_type_none(mocker: MockerFixture) -> None:
-    # Arrange: -n alone (no explicit -g) does not trip the mutual-exclusion check because
-    # options.gfx_type defaults to "vnc" (not None) while options.no_gfx is True -- the
-    # code still raises since gfx_type default "vnc" is "not None". Verify actual behavior.
+    # Arrange: -n alone must not trip the -n/-g conflict check, since -g defaults to
+    # None and "vnc" is only applied when neither flag is given.
     mocker.patch("sys.argv", ["koan", "-n"])
     koan_cls = mocker.patch("koan.cli.Koan")
 
     # Act
     result = cli.main()
 
-    # Assert: gfx_type has a default of "vnc" (never None), so combined with no_gfx being
-    # True this always hits the InfoException branch in the current implementation.
-    assert result == 1
-    koan_cls.return_value.run.assert_not_called()
+    # Assert
+    assert result == 0
+    assert koan_cls.return_value.gfx_type is None
+    koan_cls.return_value.run.assert_called_once()
 
 
 def test_main_from_koan_exception_returns_clean_error(
