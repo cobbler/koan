@@ -64,6 +64,7 @@ _VIRT_OPTION_FIELDS = (
     "pxe_boot",
     "ram",
     "type",
+    "uefi",
 )
 
 _VIRT_OPTION_FIELD_TYPES: Dict[str, Tuple[type, ...]] = {
@@ -1545,6 +1546,7 @@ EOF
             wait=self.virtinstall_wait,
             noreboot=self.virtinstall_noreboot,
             osimport=self.virtinstall_osimport,
+            uefi=bool(utils.nested_get(pd, "virt", "uefi")),
         )
 
         # print results

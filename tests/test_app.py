@@ -381,6 +381,7 @@ def _nested_virt_options(**overrides: Any) -> Dict[str, Any]:
         "pxe_boot": False,
         "ram": 64,
         "type": "auto",
+        "uefi": False,
     }
     virt.update(overrides)
     return virt
@@ -398,6 +399,7 @@ def test_validate_virt_options_accepts_complete_options_without_flattening() -> 
             pxe_boot=True,
             auto_boot=True,
             type="qemu",
+            uefi=True,
         )
     }
 
@@ -864,7 +866,7 @@ def test_virt_net_install_virt_clone_image_skips_disk_creation(
         "name": "myguest",
         "image_type": "virt-clone",
         "file": "/var/lib/libvirt/images/appliance.qcow2",
-        "virt": _nested_virt_options(),
+        "virt": _nested_virt_options(uefi=True),
     }
 
     mocker.patch.object(k, "load_virt_modules")
@@ -877,6 +879,7 @@ def test_virt_net_install_virt_clone_image_skips_disk_creation(
     # Assert
     kwargs = create_func.call_args.kwargs
     assert kwargs["disks"] == []
+    assert kwargs["uefi"] is True
 
 
 def _disk_calc_koan(mocker: MockerFixture, virt_type: str) -> Koan:

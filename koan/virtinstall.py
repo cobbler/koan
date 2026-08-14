@@ -194,6 +194,7 @@ def build_commandline(
     wait: Union[int, str] = 0,
     noreboot: bool = False,
     osimport: bool = False,
+    uefi: bool = False,
 ) -> List[str]:
     # Set flags for CLI arguments based on the virtinst_version
     # tuple above. Older versions of python-virtinst don't have
@@ -360,6 +361,16 @@ def build_commandline(
 
     if is_qemu and machine_type and not disable_machine_type:
         cmd += "--machine %s " % machine_type
+
+    if uefi and not (fullvirt or is_qemu or is_import):
+        raise InfoException(
+            "virt_uefi is not supported for a paravirtualized Xen guest "
+            "(virt_type=xenpv); UEFI firmware requires a fully virtualized "
+            "guest (e.g. virt_type=xenfv, qemu/kvm, or --import)."
+        )
+
+    if uefi:
+        cmd += "--boot uefi "
 
     if fullvirt or is_qemu or is_import:
         if fullvirt is not None:

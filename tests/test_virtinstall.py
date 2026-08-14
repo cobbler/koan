@@ -357,6 +357,106 @@ def test_build_commandline_import_uses_os_variant_not_deprecated_os_type() -> No
     assert cmd.count("--disk") == 1  # only the imported file, no synthesized extra disk
 
 
+def test_build_commandline_uefi_flag() -> None:
+    """
+    virt.uefi is for guests/images without a BIOS boot path (e.g. systemd-boot
+    appliances), which only boot with "--boot uefi".
+    """
+    cmd = build_commandline(
+        "import",
+        name="foo",
+        ram=512,
+        vcpus=1,
+        disks=[],
+        uefi=True,
+        profile_data={
+            "breed": "suse",
+            "file": "/var/lib/libvirt/images/appliance.qcow2",
+            "network_count": 1,
+            "virt_bridge": "virbr0",
+        },
+    )
+
+    assert "--boot" in cmd
+    assert "uefi" in cmd
+
+
+def test_build_commandline_no_uefi_flag_by_default() -> None:
+    cmd = build_commandline(
+        "import",
+        name="foo",
+        ram=512,
+        vcpus=1,
+        disks=[],
+        profile_data={
+            "breed": "suse",
+            "file": "/var/lib/libvirt/images/appliance.qcow2",
+            "network_count": 1,
+            "virt_bridge": "virbr0",
+        },
+    )
+
+    assert "--boot" not in cmd
+
+
+def test_build_commandline_uefi_with_xenpv_raises() -> None:
+    """
+    A xenpv guest has no firmware for UEFI and already gets its own "--boot kernel=..."
+    argument, so uefi=True must raise.
+    """
+    with pytest.raises(
+        InfoException, match="not supported for a paravirtualized Xen guest"
+    ):
+        build_commandline(
+            "xen:///",
+            name="foo",
+            ram=256,
+            uuid="ad6611b9-98e4-82c8-827f-051b6b6680d7",
+            vcpus=1,
+            bridge="br0",
+            disks=[("/tmp/foo1.img", 8), ("/dev/foo1", 0)],
+            virt_type="xenpv",
+            qemu_driver_type="virtio",
+            qemu_net_type="virtio",
+            profile_data={
+                "kernel_local": "kernel",
+                "initrd_local": "initrd",
+                "install_tree": "http://example.com/tree",
+            },
+            extra="ks=http://example.com/ks.ks",
+            uefi=True,
+        )
+
+
+def test_build_commandline_uefi_with_xenfv_still_sets_boot_uefi() -> None:
+    cmd = build_commandline(
+        "xen:///",
+        name="foo",
+        ram=256,
+        vcpus=1,
+        disks=[("/dev/foo1", 0)],
+        fullvirt=True,
+        arch="x86_64",
+        bridge="br0,br1",
+        virt_type="xenfv",
+        uefi=True,
+        profile_data={
+            "breed": "redhat",
+            "os_version": "fedora14",
+            "install_tree": "http://example.com/tree",
+            "interfaces": {
+                "eth0": {
+                    "interface_type": "na",
+                    "mac_address": "11:22:33:44:55:66",
+                },
+            },
+        },
+    )
+
+    cmd = " ".join(cmd)
+    assert "--boot uefi" in cmd
+
+
 def test_build_commandline_fractional_disk_size() -> None:
     cmd = build_commandline(
         "xen:///",
