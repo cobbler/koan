@@ -1,0 +1,87 @@
+name: Integration Tests
+
+# Runs against ghcr.io/cobbler/cobblerd:latest (Cobbler's main build) so server-side
+# schema/API changes are caught as soon as they land upstream.
+#
+# The compose stack is vendored in tests/integration/docker/ so CI doesn't need to
+# clone Cobbler; keep it in sync with Cobbler's own compose files by hand.
+#
+# Separate from testing.yml because it needs a real Docker daemon on the runner
+# (testing.yml runs inside a container) and is much slower and network-dependent.
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  schedule:
+    # Catches drift introduced purely on Cobbler's side, with zero koan-side changes.
+    - cron: "17 4 * * *"
+  workflow_dispatch:
+
+jobs:
+  integration-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout koan
+        # https://github.com/actions/checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python
+        # https://github.com/actions/setup-python
+        uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c # v6.0.0
+        with:
+          python-version: "3.11"
+
+      - name: Install system dependencies
+        # libvirt-dev/pkg-config/gcc: building the libvirt-python dependency.
+        # virtinst: koan/virtinstall.py runs `virt-install --version` at import time.
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libvirt-dev pkg-config gcc virtinst
+
+      - name: Install koan
+        run: pip install .[test]
+
+      - name: Start the Cobbler stack
+        run: docker compose -f tests/integration/docker/compose.yml up -d --no-build
+
+      - name: Wait for Cobbler's XML-RPC endpoint to be reachable through Traefik
+        run: |
+          request='<?xml version="1.0"?><methodCall><methodName>ping</methodName><params></params></methodCall>'
+          attempts=30
+          for i in $(seq 1 "${attempts}"); do
+            if response="$(curl -fsS -X POST -H 'Content-Type: text/xml' --data "${request}" http://localhost/cobbler_api)" \
+                && echo "${response}" | grep -q '<methodResponse>'; then
+              echo "Cobbler's XML-RPC endpoint is up:"
+              echo "${response}"
+              exit 0
+            fi
+            echo "not ready yet (attempt ${i}/${attempts}), retrying in 5s..."
+            sleep 5
+          done
+          echo "::error::Cobbler's XML-RPC endpoint never became reachable through Traefik"
+          docker compose -f tests/integration/docker/compose.yml logs
+          exit 1
+
+      - name: Seed fixture kernel/initrd files
+        # Cobbler requires a distro's kernel/initrd to exist on cobblerd's filesystem;
+        # conftest.py's create_distro uses these paths. Empty files are enough.
+        run: |
+          docker compose -f tests/integration/docker/compose.yml exec -T cobblerd sh -c \
+            "mkdir -p /var/lib/cobbler/fixtures && touch /var/lib/cobbler/fixtures/vmlinuz_test /var/lib/cobbler/fixtures/initrd_test.img"
+
+      - name: Run integration tests
+        run: pytest tests/integration -m integration -v
+
+      - name: Dump Cobbler logs on failure
+        if: failure()
+        run: docker compose -f tests/integration/docker/compose.yml logs
+
+      - name: Tear down the stack
+        if: always()
+        run: docker compose -f tests/integration/docker/compose.yml down -v
