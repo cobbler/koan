@@ -123,9 +123,17 @@ def start_install(
     bridge: Optional[str] = None,
     virt_type: Optional[str] = None,
     virt_auto_boot: bool = False,
+    virt_pxe_boot: bool = False,
     qemu_driver_type: Optional[str] = None,
     qemu_net_type: Optional[str] = None,
+    qemu_machine_type: Optional[str] = None,
+    wait: Union[int, str] = 0,
+    noreboot: bool = False,
+    osimport: bool = False,
+    uefi: bool = False,
 ) -> Optional[int]:
+    # virt_pxe_boot/qemu_machine_type/wait/noreboot/osimport/uefi are virt-install-only and
+    # unused here, but virt_net_install() passes them to every backend unconditionally.
     profile_data = cast(Dict[str, Any], profile_data)
 
     if "file" in profile_data:
