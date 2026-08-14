@@ -487,6 +487,85 @@ def test_get_network_info(mocker: MockerFixture) -> None:
     assert result["eth1"]["netmask"] == "?"
 
 
+def test_get_network_info_dedupes_shared_mac_addresses(
+    mocker: MockerFixture, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # Arrange: Azure/Hyper-V SR-IOV exposes a netvsc ("eth0") and a VF ("enP1s1")
+    # interface with the same MAC, which Cobbler rejects as a duplicate.
+    def fake_ifaddresses(iname: str) -> Any:
+        data = {
+            "eth0": {
+                netifaces.AF_LINK: [{"addr": "aa:bb:cc:dd:ee:ff"}],
+                netifaces.AF_INET: [
+                    {"addr": "192.168.1.5", "netmask": "255.255.255.0"}
+                ],
+            },
+            "enP1s1": {
+                netifaces.AF_LINK: [{"addr": "aa:bb:cc:dd:ee:ff"}],
+            },
+            "lo": {
+                netifaces.AF_LINK: [{"addr": "00:00:00:00:00:00"}],
+                netifaces.AF_INET: [{"addr": "127.0.0.1", "netmask": "255.0.0.0"}],
+            },
+        }
+        return data[iname]
+
+    mocker.patch("netifaces.interfaces", return_value=["eth0", "enP1s1", "lo"])
+    mocker.patch("netifaces.ifaddresses", side_effect=fake_ifaddresses)
+
+    # Act
+    result = utils.get_network_info()
+
+    # Assert
+    assert "eth0" in result
+    assert "enP1s1" not in result
+    assert "lo" in result
+
+    captured = capsys.readouterr()
+    assert "enP1s1" in captured.out
+    assert "aa:bb:cc:dd:ee:ff" in captured.out
+
+
+def test_get_network_info_dedupes_shared_mac_prefers_interface_with_ip(
+    mocker: MockerFixture, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # Arrange: same SR-IOV pair, but only the second interface ("enP1s1") has an IP,
+    # so "first seen wins" would drop the only usable one.
+    def fake_ifaddresses(iname: str) -> Any:
+        data = {
+            "eth0": {
+                netifaces.AF_LINK: [{"addr": "aa:bb:cc:dd:ee:ff"}],
+            },
+            "enP1s1": {
+                netifaces.AF_LINK: [{"addr": "aa:bb:cc:dd:ee:ff"}],
+                netifaces.AF_INET: [
+                    {"addr": "192.168.1.5", "netmask": "255.255.255.0"}
+                ],
+            },
+            "lo": {
+                netifaces.AF_LINK: [{"addr": "00:00:00:00:00:00"}],
+                netifaces.AF_INET: [{"addr": "127.0.0.1", "netmask": "255.0.0.0"}],
+            },
+        }
+        return data[iname]
+
+    mocker.patch("netifaces.interfaces", return_value=["eth0", "enP1s1", "lo"])
+    mocker.patch("netifaces.ifaddresses", side_effect=fake_ifaddresses)
+
+    # Act
+    result = utils.get_network_info()
+
+    # Assert
+    assert "enP1s1" in result
+    assert result["enP1s1"]["ip_address"] == "192.168.1.5"
+    assert "eth0" not in result
+    assert "lo" in result
+
+    captured = capsys.readouterr()
+    assert "eth0" in captured.out
+    assert "aa:bb:cc:dd:ee:ff" in captured.out
+
+
 # ---------------------------------------------------------------------------
 # connect_to_server
 # ---------------------------------------------------------------------------

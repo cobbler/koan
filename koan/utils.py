@@ -444,6 +444,7 @@ def get_network_info() -> Dict[str, Dict[str, Any]]:
     interfaces: Dict[str, Dict[str, Any]] = {}
     # get names
     inames = netifaces.interfaces()
+    kept_iname_for_mac: Dict[str, str] = {}
 
     for iname in inames:
         mac = netifaces.ifaddresses(iname)[netifaces.AF_LINK][0]["addr"]
@@ -466,13 +467,37 @@ def get_network_info() -> Dict[str, Dict[str, Any]]:
         except Exception:
             nm = "?"
 
-        interfaces[iname] = {
+        entry = {
             "ip_address": ip,
             "mac_address": mac,
             "netmask": nm,
             "bridge": bridge,
             "module": module,
         }
+
+        # Azure/Hyper-V SR-IOV exposes a netvsc and a VF interface with the same MAC, and
+        # Cobbler rejects duplicate MACs on registration. Keep one interface per MAC,
+        # preferring the one with a usable IP address.
+        if mac != "?" and mac in kept_iname_for_mac:
+            kept_iname = kept_iname_for_mac[mac]
+            if interfaces[kept_iname]["ip_address"] == "?" and ip != "?":
+                print(
+                    "- warning: skipping interface %s, its MAC address %s is already in use by another interface"
+                    % (kept_iname, mac)
+                )
+                del interfaces[kept_iname]
+                interfaces[iname] = entry
+                kept_iname_for_mac[mac] = iname
+            else:
+                print(
+                    "- warning: skipping interface %s, its MAC address %s is already in use by another interface"
+                    % (iname, mac)
+                )
+            continue
+
+        if mac != "?":
+            kept_iname_for_mac[mac] = iname
+        interfaces[iname] = entry
 
     # print interfaces
     return interfaces
