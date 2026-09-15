@@ -1,0 +1,3 @@
+# Auto-discovered by bandit; points it at the [tool.bandit] tables in pyproject.toml.
+[bandit]
+configfile = pyproject.toml

@@ -20,3 +20,8 @@ pythonVersion = "3.11"
 typeCheckingMode = "strict"
 useLibraryCodeForTypes = true
 exclude = ["build", "venv", ".venv", "node_modules"]
+
+[tool.bandit.assert_used]
+# B101 (assert used): pytest relies on plain asserts, so skip it for tests only;
+# asserts in koan/ itself should still be flagged.
+skips = ["*_test.py", "*test_*.py", "*conftest.py"]
