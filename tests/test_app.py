@@ -2597,6 +2597,68 @@ def test_get_install_tree_from_profile_data_non_suse_exception_is_swallowed() ->
     assert "install_tree" not in profile_data
 
 
+def test_get_install_tree_suse_without_tree_raises_for_virt() -> None:
+    # Arrange
+    # A distro never run through 'cobbler import' has no autoinstall_meta["tree"] and no
+    # install= override. Only --virt needs the tree (virt-install's --location).
+    k = Koan()
+    k.is_virt = True
+    profile_data = {
+        "name": "leap161-x86_64",
+        "breed": "suse",
+        "kernel_options": "",
+    }
+
+    # Act / Assert
+    with pytest.raises(InfoException, match="No install tree found for this profile"):
+        k.get_install_tree_from_profile_data(profile_data)
+
+
+def test_get_install_tree_suse_without_tree_warns_when_not_virt(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # Arrange
+    # --display/--replace-self/--kexec take kernel/initrd from the distro and never use
+    # install_tree, so a hand-added distro without a tree must not abort them.
+    k = Koan()
+    k.is_virt = False
+    profile_data = {
+        "name": "sles15",
+        "breed": "suse",
+        "kernel_options": "",
+    }
+
+    # Act
+    k.get_install_tree_from_profile_data(profile_data)
+
+    # Assert
+    assert "warning: No install tree found for this profile" in capsys.readouterr().out
+    assert "install_tree" not in profile_data
+
+
+def test_get_install_tree_from_profile_data_suse_with_tree_does_not_raise() -> None:
+    # Arrange
+    # The lookup never reads the autoinstall file, so this covers AutoYaST and Agama alike.
+    k = Koan()
+    profile_data = {
+        "name": "leap161-x86_64",
+        "breed": "suse",
+        "autoinstall_meta": {
+            "tree": "http://cobbler.example.com/cblr/links/leap161-x86_64"
+        },
+        "http_server": "cobbler.example.com",
+    }
+
+    # Act
+    k.get_install_tree_from_profile_data(profile_data)
+
+    # Assert
+    assert (
+        profile_data["install_tree"]
+        == "http://cobbler.example.com/cblr/links/leap161-x86_64"
+    )
+
+
 def test_get_install_tree_from_profile_data_suse_rpc_failure_propagates_not_mislabeled() -> (
     None
 ):

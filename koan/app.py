@@ -671,6 +671,12 @@ class Koan:
         Get the tree path from autoinstall_meta. Generate the install_tree
            using the http_server and the tree.
 
+        Breed-agnostic: Cobbler's ``cobbler import`` sets ``autoinstall_meta["tree"]`` for
+        any breed, so this also covers AutoYaST and Agama profiles.
+
+        For the "suse" breed, a missing install tree (neither ``autoinstall_meta["tree"]``
+        nor a ``kernel_options`` ``install=`` override) raises :class:`InfoException` on
+        ``--virt`` and only warns otherwise. Other breeds silently fall through.
         """
 
         try:
@@ -704,13 +710,31 @@ class Koan:
                 print("warning: autoinst found but no install_tree found")
         except (KeyError, TypeError):
             if profile_data["breed"] == "suse":
-                options = profile_data["kernel_options"].split(" ")
+                options = self.safe_load(
+                    profile_data, "kernel_options", default=""
+                ).split(" ")
                 for opt in options:
                     if opt.startswith("install="):
                         profile_data["install_tree"] = opt.replace("install=", "")
                         break
             else:
                 pass
+
+        if profile_data.get("breed") == "suse" and not self.safe_load(
+            profile_data, "install_tree"
+        ):
+            message = (
+                "No install tree found for this profile (breed=suse). For AutoYaST/Agama "
+                "(openSUSE) profiles, this usually means the distro was never imported via "
+                "a real 'cobbler import' (which sets autoinstall_meta['tree'] automatically "
+                "for any breed), or kernel_options needs an explicit 'install=<url>' "
+                "override."
+            )
+            # Only --virt needs the tree (virt-install's --location); --display,
+            # --replace-self and --kexec take kernel/initrd straight from the distro.
+            if self.is_virt:
+                raise InfoException(message)
+            print("warning: " + message)
 
     def list(self, what: str) -> bool:
         if what not in ["images", "profiles", "systems", "distros", "repos"]:
