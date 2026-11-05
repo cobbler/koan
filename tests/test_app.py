@@ -1521,6 +1521,28 @@ def test_calc_kernel_args_suse_breed() -> None:
     assert result == "autoyast=http://x/ks.cfg "
 
 
+def test_calc_kernel_args_suse_breed_agama_uses_inst_auto() -> None:
+    # Arrange
+    # Agama and AutoYaST both use breed="suse"; the "agama" template tag is the only
+    # reliable way to tell them apart (os_version isn't).
+    k = Koan()
+    pd = {
+        "autoinst": "http://x/cblr/svc/op/autoinstall/profile/leap161-x86_64",
+        "breed": "suse",
+        "kernel_options": "",
+        "os_version": "opensuse16.1",
+        "autoinstall": {"name": "built-in-autoinst.json", "tags": ["agama", "default"]},
+    }
+
+    # Act
+    result = k.calc_kernel_args(pd)
+
+    # Assert
+    assert (
+        result == "inst.auto=http://x/cblr/svc/op/autoinstall/profile/leap161-x86_64 "
+    )
+
+
 def test_calc_kernel_args_debian_breed() -> None:
     # Arrange
     k = Koan()

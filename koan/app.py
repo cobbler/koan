@@ -1354,7 +1354,18 @@ EOF
         kextra = ""
         if autoinst is not None and autoinst != "":
             if breed is not None and breed == "suse":
-                kextra = "autoyast=" + autoinst
+                # Agama (openSUSE Leap 16 / SLES 16) shares breed="suse" with AutoYaST but
+                # reads inst.auto= instead of autoyast=; its template is tagged "agama".
+                autoinstall_template = self.safe_load(
+                    pd, "autoinstall"
+                ) or self.safe_load(pd, "kickstart")
+                is_agama = isinstance(autoinstall_template, dict) and "agama" in cast(
+                    Dict[str, Any], autoinstall_template
+                ).get("tags", [])
+                if is_agama:
+                    kextra = "inst.auto=" + autoinst
+                else:
+                    kextra = "autoyast=" + autoinst
             elif breed is not None and breed == "debian" or breed == "ubuntu":
                 kextra = "auto-install/enable=true priority=critical url=" + autoinst
             else:
