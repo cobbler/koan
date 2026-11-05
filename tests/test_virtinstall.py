@@ -223,6 +223,38 @@ class KoanVirtInstallTest(unittest.TestCase):
             ),
         )
 
+    def testKvmURLSuseBreedIncludesKernelInitrdOverride(self) -> None:
+        # virt-install's install-tree detection rejects SUSE/Agama media, so the
+        # kernel/initrd paths are passed explicitly. arch=None matches what
+        # koan.virt.qemu passes for KVM; the distro arch comes from profile_data["arch"].
+        cmd = build_commandline(
+            "qemu:///system",
+            name="foo",
+            ram=256,
+            vcpus=1,
+            disks=[("/tmp/foo1.img", 8), ("/dev/foo1", 0)],
+            fullvirt=None,
+            arch=None,
+            bridge="br0",
+            virt_type="kvm",
+            qemu_driver_type="virtio",
+            qemu_net_type="virtio",
+            qemu_machine_type="pc-1.0",
+            profile_data={
+                "breed": "suse",
+                "os_version": "opensuse16.1",
+                "arch": "x86_64",
+                "install_tree": "http://example.com/cblr/links/leap161-x86_64",
+            },
+            extra="autoyast=http://example.com/cblr/svc/op/autoinstall/profile/leap161-x86_64",
+        )
+
+        cmd = " ".join(cmd)
+        assert (
+            "--location http://example.com/cblr/links/leap161-x86_64/,"
+            "kernel=boot/x86_64/loader/linux,initrd=boot/x86_64/loader/initrd "
+        ) in cmd
+
     def testImage(self) -> None:
         cmd = build_commandline(
             "import",
@@ -475,6 +507,43 @@ def test_build_commandline_fractional_disk_size() -> None:
     )
 
     assert "--disk path=/tmp/foo1.img,size=0.5" in " ".join(cmd)
+
+
+@pytest.mark.parametrize(
+    "arch,expected_location_suffix",
+    [
+        ("x86_64", "kernel=boot/x86_64/loader/linux,initrd=boot/x86_64/loader/initrd"),
+        ("i386", "kernel=boot/i386/loader/linux,initrd=boot/i386/loader/initrd"),
+        # Only x86 SUSE media nests the kernel/initrd under loader/.
+        ("aarch64", "kernel=boot/aarch64/linux,initrd=boot/aarch64/initrd"),
+        ("ppc64le", "kernel=boot/ppc64le/linux,initrd=boot/ppc64le/initrd"),
+        ("s390x", "kernel=boot/s390x/linux,initrd=boot/s390x/initrd"),
+    ],
+)
+def test_build_commandline_suse_location_kernel_initrd_per_arch(
+    arch: str, expected_location_suffix: str
+) -> None:
+    cmd = build_commandline(
+        "qemu:///system",
+        name="foo",
+        ram=256,
+        vcpus=1,
+        disks=[("/tmp/foo1.img", 8)],
+        arch=None,
+        bridge="br0",
+        virt_type="kvm",
+        profile_data={
+            "breed": "suse",
+            "os_version": "sles15",
+            "arch": arch,
+            "install_tree": "http://example.com/cblr/links/sles15-%s" % arch,
+        },
+    )
+
+    assert (
+        "--location http://example.com/cblr/links/sles15-%s/,%s "
+        % (arch, expected_location_suffix)
+    ) in " ".join(cmd)
 
 
 def _suse_import_cmd(os_version: Any) -> str:

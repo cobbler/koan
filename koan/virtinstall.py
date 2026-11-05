@@ -295,6 +295,15 @@ def build_commandline(
             profile_data["install_tree"] = profile_data["install_tree"] + "/"
 
         location = profile_data["install_tree"]
+        distro_arch = profile_data.get("arch")
+        if profile_data.get("breed") == "suse" and distro_arch:
+            # Workaround: virt-install's install-tree detection rejects SUSE/Agama media,
+            # so pass the kernel/initrd paths explicitly. Uses the distro's arch, since
+            # koan.virt.qemu.start_install() nulls the "arch" parameter for KVM.
+            boot_dir = "boot/%s/" % distro_arch
+            if distro_arch in ("i386", "i586", "i686", "x86_64"):
+                boot_dir += "loader/"
+            location += ",kernel=%slinux,initrd=%sinitrd" % (boot_dir, boot_dir)
 
     sanitized_disks = _sanitize_disks(disks)
     nics = _sanitize_nics(
