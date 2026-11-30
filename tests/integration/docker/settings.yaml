@@ -1,0 +1,27 @@
+# Cobbler settings for koan's integration suite: the defaults from Cobbler's
+# docker/compose/base.yml plus register_new_installs and allow_dynamic_settings.
+# allow_dynamic_settings can't be changed via modify_setting(), so it must be set here.
+tftpboot_location: "/srv/tftpboot"
+webdir: "/srv/www/cobbler"
+manage_tftpd: false
+allow_dynamic_settings: true
+register_new_installs: true
+
+modules:
+  authentication:
+    module: "authentication.configfile"
+    hash_algorithm: "sha3_512"
+  authorization:
+    module: "authorization.allowall"
+  dns:
+    module: "managers.bind"
+  dhcp:
+    module: "managers.isc"
+  httpd:
+    module: "managers.dynamic_httpd"
+  tftpd:
+    module: "managers.dynamic_tftp"
+  process_management:
+    module: "auto"
+  serializers:
+    module: "serializers.file"

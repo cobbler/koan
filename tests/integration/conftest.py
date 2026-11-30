@@ -1,0 +1,265 @@
+"""
+Shared fixtures for koan's live-server integration test suite.
+
+These need a running Cobbler server at KOAN_IT_COBBLER_URL (default:
+http://localhost/cobbler_api) and are deselected by default (see pytest.ini). Run with:
+
+    pytest tests/integration -m integration -v
+
+See tests/integration/docker/compose.yml and .github/workflows/integration.yml for
+how CI brings one up.
+
+These (empty) files must already exist on the *server's* filesystem:
+    /var/lib/cobbler/fixtures/vmlinuz_test
+    /var/lib/cobbler/fixtures/initrd_test.img
+"""
+
+# SPDX-License-Identifier: GPL-2.0-or-later
+# SPDX-FileCopyrightText: Copyright 2026 Team Cobbler
+
+import os
+import time
+import urllib.parse
+import uuid
+import xmlrpc.client
+from typing import Any, Callable, Generator, List, Tuple
+
+import pytest
+
+DEFAULT_COBBLER_URL = "http://localhost/cobbler_api"
+DEFAULT_USERNAME = "cobbler"
+DEFAULT_PASSWORD = "cobbler"
+
+FIXTURE_KERNEL_PATH = "/var/lib/cobbler/fixtures/vmlinuz_test"
+FIXTURE_INITRD_PATH = "/var/lib/cobbler/fixtures/initrd_test.img"
+
+AttrArgs = List[Tuple[List[str], Any]]
+
+
+def wait_for_cobblerd(
+    remote: Any, timeout: float = 60.0, interval: float = 1.0
+) -> None:
+    """Poll the server's XML-RPC endpoint until it responds or timeout expires."""
+    deadline = time.monotonic() + timeout
+    last_error: BaseException = TimeoutError("no attempt was made")
+    while time.monotonic() < deadline:
+        try:
+            remote.ping()
+            return
+        except (OSError, xmlrpc.client.ProtocolError) as error:
+            last_error = error
+            time.sleep(interval)
+    raise TimeoutError(
+        "Cobbler server's XML-RPC endpoint did not become reachable within "
+        f"{timeout}s"
+    ) from last_error
+
+
+@pytest.fixture(scope="session", name="cobbler_url")
+def fixture_cobbler_url() -> str:
+    return os.environ.get("KOAN_IT_COBBLER_URL", DEFAULT_COBBLER_URL)
+
+
+def cobbler_hostname(cobbler_url: str) -> str:
+    """Extract the bare hostname from cobbler_url, for koan's --server flag."""
+    hostname = urllib.parse.urlparse(cobbler_url).hostname
+    assert hostname is not None, f"Could not parse a hostname out of {cobbler_url!r}"
+    return hostname
+
+
+@pytest.fixture(scope="session", name="remote")
+def fixture_remote(cobbler_url: str) -> Any:
+    remote = xmlrpc.client.ServerProxy(cobbler_url)
+    try:
+        wait_for_cobblerd(remote)
+    except TimeoutError as error:
+        pytest.fail(str(error))
+    return remote
+
+
+@pytest.fixture(scope="session", name="token")
+def fixture_token(remote: Any) -> str:
+    username = os.environ.get("KOAN_IT_COBBLER_USER", DEFAULT_USERNAME)
+    password = os.environ.get("KOAN_IT_COBBLER_PASSWORD", DEFAULT_PASSWORD)
+    token = remote.login(username, password)
+    if not token:
+        pytest.fail("Could not obtain an XML-RPC token from the Cobbler server")
+    return token
+
+
+@pytest.fixture(name="unique_name")
+def fixture_unique_name() -> Callable[[str], str]:
+    """Collision-free object names, since the server may be shared and reused."""
+
+    def _unique_name(prefix: str) -> str:
+        return f"koan-it-{prefix}-{uuid.uuid4().hex[:8]}"
+
+    return _unique_name
+
+
+@pytest.fixture(name="unique_mac")
+def fixture_unique_mac() -> Callable[[], str]:
+    """Collision-free MAC addresses (Cobbler rejects duplicate MACs by default)."""
+
+    def _unique_mac() -> str:
+        octets = uuid.uuid4().hex[:8]
+        return "52:54:" + ":".join(octets[i : i + 2] for i in range(0, 8, 2))
+
+    return _unique_mac
+
+
+@pytest.fixture(name="create_distro")
+def fixture_create_distro(
+    remote: Any, token: str
+) -> Generator[Callable[[AttrArgs], str], None, None]:
+    created: List[str] = []
+
+    def _create_distro(args: AttrArgs) -> str:
+        did = remote.new_distro(token)
+        for key, value in args:
+            remote.modify_distro(did, key, value, token)
+        remote.save_distro(did, True, True, "new", token)
+        created.append(did)
+        return did
+
+    yield _create_distro
+
+    for uid in created:
+        try:
+            remote.remove_distro(uid, token)
+        except xmlrpc.client.Fault:
+            pass
+
+
+@pytest.fixture(name="create_profile")
+def fixture_create_profile(
+    remote: Any, token: str
+) -> Generator[Callable[[AttrArgs], str], None, None]:
+    created: List[str] = []
+
+    def _create_profile(args: AttrArgs) -> str:
+        pid = remote.new_profile(token)
+        for key, value in args:
+            remote.modify_profile(pid, key, value, token)
+        remote.save_profile(pid, True, True, "new", token)
+        created.append(pid)
+        return pid
+
+    yield _create_profile
+
+    for uid in created:
+        try:
+            remote.remove_profile(uid, token)
+        except xmlrpc.client.Fault:
+            pass
+
+
+@pytest.fixture(name="create_system")
+def fixture_create_system(
+    remote: Any, token: str
+) -> Generator[Callable[[AttrArgs], str], None, None]:
+    created: List[str] = []
+
+    def _create_system(args: AttrArgs) -> str:
+        sid = remote.new_system(token)
+        for key, value in args:
+            remote.modify_system(sid, key, value, token)
+        remote.save_system(sid, True, True, "new", token)
+        created.append(sid)
+        return sid
+
+    yield _create_system
+
+    for uid in created:
+        try:
+            remote.remove_system(uid, token)
+        except xmlrpc.client.Fault:
+            pass
+
+
+@pytest.fixture(name="create_network_interface")
+def fixture_create_network_interface(
+    remote: Any, token: str
+) -> Callable[[str, AttrArgs], str]:
+    def _create_network_interface(sid: str, args: AttrArgs) -> str:
+        nid = remote.new_network_interface(sid, token)
+        for key, value in args:
+            remote.modify_network_interface(nid, key, value, token)
+        remote.save_network_interface(nid, True, True, "new", token)
+        return nid
+
+    return _create_network_interface
+
+
+# Non-default virt.* values, so a silent fallback to defaults gets caught.
+SEEDED_VIRT_VALUES = {
+    "ram": 2048,
+    "cpus": 4,
+    "disk_driver": "qcow2",
+    "file_size": 10.0,
+    "path": "/var/lib/libvirt/images",
+    "pxe_boot": True,
+    "auto_boot": True,
+    "type": "qemu",
+    "uefi": True,
+}
+
+
+@pytest.fixture(name="seeded_distro")
+def fixture_seeded_distro(
+    create_distro: Callable[[AttrArgs], str], unique_name: Callable[[str], str]
+) -> str:
+    return create_distro(
+        [
+            (["name"], unique_name("distro")),
+            (["arch"], "x86_64"),
+            (["breed"], "generic"),
+            (["kernel"], FIXTURE_KERNEL_PATH),
+            (["initrd"], FIXTURE_INITRD_PATH),
+        ]
+    )
+
+
+@pytest.fixture(name="seed_profile_with_virt")
+def fixture_seed_profile_with_virt(
+    create_profile: Callable[[AttrArgs], str],
+    seeded_distro: str,
+    unique_name: Callable[[str], str],
+) -> Tuple[str, str]:
+    """
+    Returns (profile_uid, profile_name) for a freshly-created Profile with
+    SEEDED_VIRT_VALUES applied via the two-element ["virt", field] attribute path.
+    """
+    name = unique_name("profile")
+    args: AttrArgs = [(["name"], name), (["distro"], seeded_distro)]
+    args += [(["virt", field], value) for field, value in SEEDED_VIRT_VALUES.items()]
+    pid = create_profile(args)
+    return pid, name
+
+
+@pytest.fixture(name="seed_system_with_virt")
+def fixture_seed_system_with_virt(
+    create_system: Callable[[AttrArgs], str],
+    create_network_interface: Callable[[str, AttrArgs], str],
+    seed_profile_with_virt: Tuple[str, str],
+    unique_name: Callable[[str], str],
+    unique_mac: Callable[[], str],
+) -> Tuple[str, str]:
+    """
+    Returns (system_uid, system_name) for a freshly-created System (attached to the
+    seed_profile_with_virt profile) with SEEDED_VIRT_VALUES applied the same way,
+    plus a NIC.
+    """
+    profile_uid, _ = seed_profile_with_virt
+    name = unique_name("system")
+    args: AttrArgs = [(["name"], name), (["profile"], profile_uid)]
+    args += [(["virt", field], value) for field, value in SEEDED_VIRT_VALUES.items()]
+    sid = create_system(args)
+    create_network_interface(
+        sid,
+        [
+            (["name"], "default"),
+            (["mac_address"], unique_mac()),
+        ],
+    )
+    return sid, name
