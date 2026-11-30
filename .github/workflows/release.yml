@@ -4,6 +4,9 @@ on:
   push:
     branches:
       - main
+  # Allows re-running a release that failed after semantic-release pushed its
+  # tag, without needing a throwaway commit on main.
+  workflow_dispatch:
 
 permissions:
   contents: write
@@ -84,6 +87,13 @@ jobs:
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
           path: artifacts
+      - name: Fetch semantic-release notes refs
+        # actions/checkout only fetches heads and tags. semantic-release keeps
+        # per-release channel data in refs/notes/semantic-release-*; without
+        # them locally, pushing the new notes ref can be rejected by GitHub
+        # with "missing necessary objects", aborting the release after the tag
+        # was already pushed.
+        run: git fetch origin '+refs/notes/*:refs/notes/*'
       - name: Run semantic-release
         # Publishes the same version determine-version computed (same
         # commits, so semantic-release recomputes it identically) and
