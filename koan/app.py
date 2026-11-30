@@ -1154,10 +1154,12 @@ EOF
         """
 
         # save autoinst to file
-        ksdata = cast(str, utils.urlread(autoinst))
-        fd = open("/var/spool/koan/ks.cfg", "w+")
-        fd.write(ksdata)
-        fd.close()
+        # urlread() returns bytes for HTTP(S) and str for NFS/file URLs.
+        ksdata = utils.urlread(autoinst)
+        if isinstance(ksdata, str):
+            ksdata = ksdata.encode()
+        with open("/var/spool/koan/ks.cfg", "wb") as ks_file:
+            ks_file.write(ksdata)
 
         # handle insertion of autoinst based on type of initrd
         fd = open("/var/spool/koan/insert.sh", "w+")

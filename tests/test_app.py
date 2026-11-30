@@ -2879,3 +2879,26 @@ def test_autodetect_system_no_match_interactive_returns_none(
 
     # Act / Assert
     assert k.autodetect_system(allow_interactive=True) is None
+
+
+@pytest.mark.parametrize("downloaded", [b"ks", "ks"])
+def test_build_initrd_writes_autoinst_bytes(
+    mocker: MockerFixture, downloaded: Any
+) -> None:
+    # Arrange
+    # utils.urlread() returns bytes for HTTP, so the file must be opened in binary mode.
+    k = Koan()
+    mocker.patch("koan.app.utils.urlread", return_value=downloaded)
+    mocker.patch("koan.app.utils.subprocess_call")
+    mocker.patch("koan.app.shutil.copyfile")
+    mocked_open = mocker.patch(
+        "builtins.open",
+        mocker.mock_open(),  # pyright: ignore[reportUnknownMemberType]
+    )
+
+    # Act
+    k.build_initrd("/boot/initrd.img_koan", "http://srv/ks.cfg", {})
+
+    # Assert
+    assert mocked_open.call_args_list[0] == call("/var/spool/koan/ks.cfg", "wb")
+    mocked_open().write.assert_any_call(b"ks")
