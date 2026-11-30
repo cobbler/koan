@@ -52,6 +52,54 @@ def test_net_install_handles_template_object_autoinst(
     after_download.assert_called_once_with(k, profile_data)
 
 
+def _image_net_install(mocker: MockerFixture, autoinst: Any) -> Dict[str, Any]:
+    k = Koan()
+    k.image = "win"
+    k.profile = None
+    k.system = None
+    k.is_virt = False
+    k.is_display = True
+    profile_data: Dict[str, Any] = {
+        "name": "win",
+        "http_server": "cobbler.example.com",
+        "breed": "windows",
+        "autoinst": autoinst,
+    }
+    mocker.patch.object(k, "get_data", return_value=profile_data)
+    mocker.patch.object(k, "get_install_tree_from_autoinst")
+    k.net_install(MagicMock())
+    return profile_data
+
+
+@pytest.mark.parametrize(
+    "autoinst",
+    [
+        {"uid": "template-uid", "uri": {"schema": "file", "path": "/x/unattend.xml"}},
+        "/var/lib/cobbler/templates/unattend.xml",
+        "unattend.xml",
+    ],
+)
+def test_net_install_image_drops_unrenderable_autoinst(
+    mocker: MockerFixture, capsys: pytest.CaptureFixture[str], autoinst: Any
+) -> None:
+    # Arrange / Act
+    # Cobbler's autoinstall endpoint only renders profiles and systems; an image URL
+    # would put Cobbler's error page on the answer-file floppy.
+    profile_data = _image_net_install(mocker, autoinst)
+
+    # Assert
+    assert "autoinst" not in profile_data
+    assert "cannot render autoinstall templates for images" in capsys.readouterr().out
+
+
+def test_net_install_image_keeps_absolute_url_autoinst(mocker: MockerFixture) -> None:
+    # Arrange / Act
+    profile_data = _image_net_install(mocker, "http://files.example.com/unattend.xml")
+
+    # Assert
+    assert profile_data["autoinst"] == "http://files.example.com/unattend.xml"
+
+
 def test_get_install_tree_from_autoinst_uses_http_server_port(
     mocker: MockerFixture,
 ) -> None:

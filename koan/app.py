@@ -447,6 +447,20 @@ class Koan:
             if profile_data.get("kickstart", "") != "":
                 profile_data["autoinst"] = profile_data["kickstart"]
 
+        image_autoinst = profile_data.get("autoinst") if self.image else None
+        if image_autoinst and (
+            isinstance(image_autoinst, dict)
+            or image_autoinst[0] == "/"
+            or os.path.dirname(image_autoinst) == ""
+        ):
+            # Cobbler's /cblr/svc autoinstall endpoint only renders profiles and systems;
+            # absolute URLs on an image are still passed through.
+            print(
+                "- warning: Cobbler cannot render autoinstall templates for images, "
+                "ignoring this image's autoinstall template"
+            )
+            del profile_data["autoinst"]
+
         if "autoinst" in profile_data:
             # Cobbler >= 4.0 renders "autoinst" as a Template item dict, which doesn't say
             # where to fetch the rendered content, so build the /cblr/svc URL for it.
